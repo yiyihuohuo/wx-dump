@@ -1,0 +1,27 @@
+[package]
+name = "wx-dump-mcp"
+description = "Model Context Protocol server exposing wx-dump to AI assistants."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[features]
+default = ["remote"]
+remote = ["dep:wx-dump-remote"]
+
+[dependencies]
+wx-dump-core = { workspace = true }
+wx-dump-remote = { workspace = true, optional = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

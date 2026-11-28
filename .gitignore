@@ -1,0 +1,31 @@
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# Tauri generated files
+crates/wx-dump-gui/gen/
+
+# Runtime data and local build output
+*.wxapkg
+.unpack_report.json
+dist/
+out/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+local.toml
+config.local.*
+
+# Agent working data
+.workbuddy/
+.zcode/
