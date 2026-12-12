@@ -576,6 +576,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_login_keeps_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let identity = crate::oauth::ClientIdentity::generate();
+        let session = LoginSession {
+            session_id: "sid".to_owned(),
+            login_id: None,
+            qr_url: "https://example/qr".to_owned(),
+            state: identity.guid.clone(),
+            identity,
+            started_at: 10,
+            expires_in: 240,
+        };
+        store.remember_pending(&session).unwrap();
+
+        let resumed = Store::at(dir.path().join("remote"))
+            .unwrap()
+            .pending()
+            .unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].state.len(), 32, "{}", resumed[0].state);
+        assert_eq!(resumed[0].identity.guid, resumed[0].state);
+        assert_eq!(resumed[0].identity.qimei36.len(), 36);
+    }
+
+    #[test]
     fn the_legacy_multi_account_file_adopts_its_newest_record() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("remote");

@@ -716,6 +716,52 @@ mod tests {
     }
 
     #[test]
+    fn the_hand_back_sends_guid_equal_to_state_and_a_qimei36() {
+        let response = "HTTP/1.1 200 OK\r\nSet-Cookie: accesstoken=TOKEN\r\nSet-Cookie: openid=OW\r\nSet-Cookie: refreshtoken=RT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        let (base, seen, handle) = serve(vec![response]);
+        let identity = test_identity();
+        let agent = crate::oauth::agent_no_redirects_direct(Duration::from_secs(5)).unwrap();
+        let credentials = exchange_code_with("CODE", &identity.guid, &identity, &base, agent)
+            .expect("a successful hand-back");
+        handle.join().unwrap();
+
+        let request = seen.lock().unwrap()[0].to_lowercase();
+        let cookie = request
+            .lines()
+            .find(|line| line.starts_with("cookie:"))
+            .expect("the hand-back must carry a cookie header");
+        assert!(
+            cookie.contains(&format!("guid={}", identity.guid.to_lowercase())),
+            "{cookie}"
+        );
+        assert!(
+            cookie.contains(&format!("qimei36={}", identity.qimei36.to_lowercase())),
+            "{cookie}"
+        );
+        assert_eq!(credentials.access_token, "TOKEN");
+    }
+
+    #[test]
+    fn credentials_are_harvested_across_redirects() {
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: /cb2\r\nSet-Cookie: accesstoken=TOKEN-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        let landing = "HTTP/1.1 200 OK\r\nSet-Cookie: openid=OW-1\r\nSet-Cookie: refreshtoken=RT-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        let (base, _seen, handle) = serve(vec![redirect, landing]);
+        let credentials = exchange_against(&base).expect("a successful hand-back");
+        handle.join().unwrap();
+
+        assert_eq!(credentials.access_token, "TOKEN-1");
+        assert_eq!(credentials.open_id, "OW-1");
+        assert_eq!(credentials.refresh_token, "RT-1");
+        assert!(
+            credentials
+                .cookies
+                .iter()
+                .any(|(name, value)| name == "guid" && value == &"a".repeat(32)),
+            "the identity cookies must survive the redirect chain"
+        );
+    }
+
+    #[test]
     fn the_code_exchange_does_not_fall_back_to_a_direct_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
