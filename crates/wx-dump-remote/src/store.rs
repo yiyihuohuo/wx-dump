@@ -559,6 +559,7 @@ mod tests {
             login_id: None,
             qr_url: "https://example/qr".to_owned(),
             state: "state".to_owned(),
+            identity: Default::default(),
             started_at: 10,
             expires_in: 240,
         };
