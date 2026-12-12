@@ -14,7 +14,7 @@ use md5::Digest as _;
 use serde::{Deserialize, Deserializer};
 
 use crate::error::{Error, Result};
-use crate::oauth::{agent, USER_AGENT};
+use crate::oauth::{agent, ClientIdentity, YYB_USER_AGENT};
 use crate::session::UalCredentials;
 
 /// Base URL of the access service.
@@ -45,14 +45,23 @@ pub struct UserProfile {
 
 /// Exchanges the confirmed scan's code for tokens.
 ///
-/// The service answers the exchange with redirects that set the credential cookies; every
-/// hop is followed and the cookies collected, exactly like the reference client.
-pub fn exchange_code(code: &str, state: &str) -> Result<UalCredentials> {
+/// The desktop client authorizes as an installed App Store build, so the
+/// hand-back carries its identity cookies (`yybClient-id`, `guid`, `qimei36`
+/// plus the channel/SDK build fields) and is issued from the client's own user
+/// agent. The service then answers with redirects that set the credential
+/// cookies; every hop is followed and the cookies collected, exactly like the
+/// reference client.
+pub fn exchange_code(
+    code: &str,
+    state: &str,
+    identity: &ClientIdentity,
+) -> Result<UalCredentials> {
     let mut credentials = UalCredentials {
         login_type: "WX".to_owned(),
         ..UalCredentials::default()
     };
-    let mut cookies: Vec<(String, String)> = Vec::new();
+    let identity = identity.resolved(state);
+    let mut cookies: Vec<(String, String)> = identity.cookies();
     let mut url = format!(
         "{BASE_URL}{PATH_OAUTH}?login_type=WX&code={}&state={}",
         encode(code),
@@ -60,11 +69,22 @@ pub fn exchange_code(code: &str, state: &str) -> Result<UalCredentials> {
     );
 
     for _ in 0..10 {
+        let jar = cookie_jar(&cookies);
         let mut request = crate::oauth::agent_no_redirects(Duration::from_secs(20))?
             .get(&url)
-            .set("User-Agent", USER_AGENT);
-        for (name, value) in &cookies {
-            request = request.set("Cookie", &format!("{name}={value}"));
+            .set("User-Agent", YYB_USER_AGENT)
+            .set(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            )
+            .set("Accept-Language", "en-US,en;q=0.9")
+            .set("Referer", "https://open.weixin.qq.com/")
+            .set("Upgrade-Insecure-Requests", "1")
+            .set("Sec-Fetch-Site", "same-site")
+            .set("Sec-Fetch-Mode", "navigate")
+            .set("Sec-Fetch-Dest", "iframe");
+        if !jar.is_empty() {
+            request = request.set("Cookie", &jar);
         }
         let response = request
             .call()
@@ -72,10 +92,7 @@ pub fn exchange_code(code: &str, state: &str) -> Result<UalCredentials> {
         for cookie in response.all("set-cookie") {
             if let Some((name, value)) = split_cookie(cookie) {
                 absorb(&mut credentials, &name, &value);
-                match cookies.iter_mut().find(|(known, _)| known == &name) {
-                    Some(slot) => slot.1 = value,
-                    None => cookies.push((name, value)),
-                }
+                set_cookie(&mut cookies, name, value);
             }
         }
         let location = response.header("location").unwrap_or_default().to_owned();
@@ -343,7 +360,7 @@ pub fn login_buffer(device_key: &str, credentials: &UalCredentials) -> Result<St
         Error::Protocol(format!("the buffer request could not be encoded: {err}"))
     })?;
     let (timestamp, nonce, signature) = sign(&body);
-    let cookies = cookie_header(credentials);
+    let cookies = cookie_jar(&credentials.cookies);
     let mut request = agent(Duration::from_secs(20))?
         .post(&format!("{BASE_URL}{PATH_LOGIN_BUFFER}"))
         .set("Content-Type", "application/json")
@@ -375,14 +392,21 @@ pub fn login_buffer(device_key: &str, credentials: &UalCredentials) -> Result<St
 
 // ---------------------------------------------------------------- internals
 
-/// Cookie header the access service expects, from the credential cookies.
-fn cookie_header(credentials: &UalCredentials) -> String {
-    credentials
-        .cookies
+/// Renders a cookie jar as the single `Cookie` header the service expects.
+fn cookie_jar(cookies: &[(String, String)]) -> String {
+    cookies
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// Applies one `Set-Cookie` pair to a jar, replacing a known name in place.
+fn set_cookie(jar: &mut Vec<(String, String)>, name: String, value: String) {
+    match jar.iter_mut().find(|(known, _)| known == &name) {
+        Some(slot) => slot.1 = value,
+        None => jar.push((name, value)),
+    }
 }
 
 /// Absorbs the cookies of a response into the credentials.
@@ -544,5 +568,24 @@ mod tests {
     fn query_values_are_percent_encoded() {
         assert_eq!(encode("a+b c"), "a%2Bb%20c");
         assert_eq!(encode("plain-1_2.3~4"), "plain-1_2.3~4");
+    }
+
+    #[test]
+    fn the_exchange_jar_keeps_the_identity_and_replaces_credentials() {
+        let identity = ClientIdentity {
+            guid: "a".repeat(32),
+            yyb_client_id: "11111111-2222-4333-8444-555555555555".to_owned(),
+            qimei36: "b".repeat(36),
+        };
+        let mut jar = identity.cookies();
+        assert!(cookie_jar(&jar).contains(&format!("guid={}", "a".repeat(32))));
+        assert!(cookie_jar(&jar).contains("channel=2100100012"));
+
+        set_cookie(&mut jar, "openid".to_owned(), "ow-first".to_owned());
+        set_cookie(&mut jar, "openid".to_owned(), "ow-second".to_owned());
+        let header = cookie_jar(&jar);
+        assert!(header.contains("openid=ow-second"), "{header}");
+        assert_eq!(header.matches("openid=").count(), 1, "{header}");
+        assert!(header.contains("yybClient-id=11111111-2222-4333-8444-555555555555"));
     }
 }

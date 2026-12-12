@@ -177,7 +177,7 @@ impl Remote {
 
     /// Turns a confirmed scan into the stored account: tokens, profile, buffer, ManualAuth.
     fn finalize_login(&self, session: &LoginSession, code: &str) -> Result<()> {
-        let mut credentials = ual::exchange_code(code, &session.state)?;
+        let mut credentials = ual::exchange_code(code, &session.state, &session.identity)?;
         let _ = ual::refresh_token(&mut credentials);
         let profile = ual::user_profile(&credentials).ok();
         // A login buffer is one-shot. ManualAuth redeems the first ticket to
