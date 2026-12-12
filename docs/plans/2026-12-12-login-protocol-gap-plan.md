@@ -270,6 +270,12 @@ redirected: bool     // 是否已经跟随过至少一次 3xx
 
 在上述问题有确定答案前，不排期、不写代码。
 
+### 评估结论（2026-12-12）
+
+- 依据 YYB `internal/qr/qr.go:131-187` 的分支实现：pcmgr 固定 `state="233"`、ldplayer 固定 `state="ldplayer"`（非 hex）、gameassist 使用数值 state 且非数值会被拒（`-109`）。这三者与「32 hex + `guid` == state」的网关规则**结构性冲突**，不能复用 appstore 的换票链路。
+- qbbrowser 使用 32 hex state，但 appid、redirect、凭据 businessid 均未知，未验证；不能假定与 appstore 完全一致。
+- 结论：本期只保留 appstore；渠道覆盖不排期。若产品确有多渠道需求，按渠道单独立项，先完成抓包与凭据端点确认，再评估实现。
+
 ---
 
 ## 9. 风险与回滚
