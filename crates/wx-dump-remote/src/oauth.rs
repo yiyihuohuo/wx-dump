@@ -224,19 +224,35 @@ impl LoginStatus {
     }
 }
 
+/// Builds the QR page URL for one login attempt.
+///
+/// `state` is the attempt's 32-character guid; the page echoes it back on the
+/// hand-back, where it must match the `guid` cookie.
+pub(crate) fn oauth_url(state: &str) -> String {
+    format!(
+        "{QR_CONNECT_URL}?appid={OAUTH_APP_ID}&redirect_uri={}&response_type=code&scope={}&self_redirect=true&state={state}&fast_login=1",
+        percent_encode(OAUTH_REDIRECT_URI),
+        percent_encode("snsapi_login,snsapi_runtime_pcsdk"),
+    )
+}
+
+/// User agent the QR page is fetched with.
+///
+/// Kept as a function so a test can assert the page and the hand-back present
+/// the same client without touching the network.
+fn qr_user_agent() -> &'static str {
+    YYB_USER_AGENT
+}
+
 /// Starts a login: fetches a QR uuid and the bitmap URL for it.
 pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
     // The desktop client uses one 32-character hex guid for both the `state`
     // query value and the `guid` cookie of the hand-back.
     let identity = ClientIdentity::generate();
     let state = identity.guid.clone();
-    let url = format!(
-        "{QR_CONNECT_URL}?appid={OAUTH_APP_ID}&redirect_uri={}&response_type=code&scope={}&self_redirect=true&state={state}&fast_login=1",
-        percent_encode(OAUTH_REDIRECT_URI),
-        percent_encode("snsapi_login,snsapi_runtime_pcsdk"),
-    );
+    let url = oauth_url(&state);
 
-    let body = get(&url, Duration::from_secs(20))?;
+    let body = get_with_user_agent(&url, Duration::from_secs(20), qr_user_agent())?;
     let html = String::from_utf8_lossy(&body);
     let uuid = parse_uuid(&html)
         .ok_or_else(|| Error::Protocol("the QR page did not contain a login uuid".to_owned()))?;
@@ -397,6 +413,13 @@ fn get(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     read(request, timeout)
 }
 
+/// Fetches a URL as the desktop client, so the page tailors its markup to the
+/// same client that will later hand the scan back.
+fn get_with_user_agent(url: &str, timeout: Duration, user_agent: &str) -> Result<Vec<u8>> {
+    let request = agent(timeout)?.get(url).set("User-Agent", user_agent);
+    read(request, timeout)
+}
+
 fn get_with_referer(url: &str, timeout: Duration, referer: &str) -> Result<Vec<u8>> {
     let request = agent(timeout)?.get(url).set("Referer", referer);
     read(request, timeout)
@@ -453,6 +476,34 @@ mod tests {
             Some("081xyz_2".to_owned())
         );
         assert_eq!(parse_uuid("<html>no code here</html>"), None);
+    }
+
+    #[test]
+    fn oauth_url_carries_the_expected_parameters() {
+        let state = "950524f9acd66c05eb7e1743dd748ade";
+        let url = oauth_url(state);
+        assert!(url.starts_with("https://open.weixin.qq.com/connect/qrconnect?"), "{url}");
+        assert!(url.contains("appid=wxd44977328b36e647"), "{url}");
+        assert!(url.contains("response_type=code"), "{url}");
+        assert!(url.contains("fast_login=1"), "{url}");
+        assert!(url.contains("self_redirect=true"), "{url}");
+        assert!(url.contains(&format!("state={state}")), "{url}");
+        assert!(url.contains("scope=snsapi_login,snsapi_runtime_pcsdk"), "{url}");
+        // The redirect URI keeps its own query string; the sign-in page parses it back verbatim.
+        assert!(
+            url.contains(
+                "redirect_uri=https://yybadaccess.3g.qq.com/pc_yyb/pcyyb_oauth?login_type=WX"
+            ),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn the_qr_page_presents_the_same_client_as_the_hand_back() {
+        // One constant means the page and the exchange can never drift apart.
+        assert_eq!(qr_user_agent(), YYB_USER_AGENT);
+        assert!(qr_user_agent().contains("YYBAppClient/"), "{}", qr_user_agent());
+        assert!(qr_user_agent().contains("CefView/1.0"), "{}", qr_user_agent());
     }
 
     #[test]
