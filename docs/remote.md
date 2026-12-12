@@ -24,6 +24,26 @@ Wire-level fidelity was proven against the Go reference: with deterministic rand
 Rust seal produces a byte-identical envelope, and a live stored session sends a frame the
 service accepts (`ret=0`).
 
+## The OAuth hand-back
+
+The access service binds a scan to the client that opened the QR, so a login carries a
+desktop client identity for the whole attempt:
+
+| Field | Value |
+|---|---|
+| `state` / `guid` | one random 32-character hex id, used as both |
+| `yybClient-id` | random UUID |
+| `qimei36` | 18 random bytes, hex |
+| `appid` | `wxd44977328b36e647` |
+| `login_from` / `login_method` | `platform_login` / `fast_login` |
+| `channel` | `2100100012` |
+| `wx_sdk_version` / `androws_version` | `5.10.8200.431` / `5.10.8200.6949` |
+
+The hand-back uses the `YYBAppClient` user agent and sends the desktop client's
+`Referer`/`Sec-Fetch-*` headers. Credentials arrive as `Set-Cookie` during the redirect
+chain and replace the empty slots of that jar in place, so the cookie list later signed
+calls send is the one the desktop client would have.
+
 ## Where state lives
 
 One directory under the platform's application-data root:
