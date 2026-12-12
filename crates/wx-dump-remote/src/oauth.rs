@@ -388,6 +388,15 @@ pub(crate) fn agent_no_redirects_direct(timeout: Duration) -> Result<ureq::Agent
     agent_with(timeout, 0, None)
 }
 
+/// Agent with an explicit proxy, used by the "dead proxy" tests.
+#[cfg(test)]
+pub(crate) fn agent_no_redirects_with_proxy(
+    timeout: Duration,
+    proxy: Option<&str>,
+) -> Result<ureq::Agent> {
+    agent_with(timeout, 0, proxy)
+}
+
 fn agent_with(timeout: Duration, redirects: u32, proxy: Option<&str>) -> Result<ureq::Agent> {
     // rustls: pure Rust TLS, compiles for every target including Android.
     let mut builder = ureq::AgentBuilder::new()
@@ -415,16 +424,73 @@ fn proxy_from_env() -> Option<String> {
     None
 }
 
+/// One fetch attempt. Transport failures are kept apart from HTTP answers so a
+/// dead proxy can be retried directly without masking a real 4xx.
+enum FetchError {
+    Status(u16),
+    Transport(String),
+    Fatal(String),
+}
+
+impl FetchError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Status(code) => Error::Network(format!("HTTP {code}")),
+            Self::Transport(message) | Self::Fatal(message) => Error::Network(message),
+        }
+    }
+}
+
+fn fetch_once(
+    url: &str,
+    timeout: Duration,
+    user_agent: &str,
+    proxy: Option<&str>,
+) -> std::result::Result<Vec<u8>, FetchError> {
+    let agent =
+        agent_with(timeout, 5, proxy).map_err(|err| FetchError::Fatal(err.to_string()))?;
+    let response = agent
+        .get(url)
+        .set("User-Agent", user_agent)
+        .timeout(timeout)
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::Status(code, _) => FetchError::Status(code),
+            ureq::Error::Transport(transport) => {
+                FetchError::Transport(transport.message().unwrap_or("transport error").to_owned())
+            }
+        })?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes)
+        .map_err(|err| FetchError::Transport(err.to_string()))?;
+    Ok(bytes)
+}
+
 fn get(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    let request = agent(timeout)?.get(url);
-    read(request, timeout)
+    get_with_user_agent(url, timeout, USER_AGENT)
 }
 
 /// Fetches a URL as the desktop client, so the page tailors its markup to the
 /// same client that will later hand the scan back.
 fn get_with_user_agent(url: &str, timeout: Duration, user_agent: &str) -> Result<Vec<u8>> {
-    let request = agent(timeout)?.get(url).set("User-Agent", user_agent);
-    read(request, timeout)
+    fetch_with_proxy(url, timeout, user_agent, proxy_from_env().as_deref())
+}
+
+/// Page and bitmap fetches are idempotent, so an unreachable proxy may fall
+/// back to a direct connection. The code exchange deliberately does not use it.
+fn fetch_with_proxy(
+    url: &str,
+    timeout: Duration,
+    user_agent: &str,
+    proxy: Option<&str>,
+) -> Result<Vec<u8>> {
+    match fetch_once(url, timeout, user_agent, proxy) {
+        Ok(bytes) => Ok(bytes),
+        Err(FetchError::Transport(_)) if proxy.is_some() => {
+            fetch_once(url, timeout, user_agent, None).map_err(FetchError::into_error)
+        }
+        Err(err) => Err(err.into_error()),
+    }
 }
 
 fn get_with_referer(url: &str, timeout: Duration, referer: &str) -> Result<Vec<u8>> {
@@ -511,6 +577,33 @@ mod tests {
         assert_eq!(qr_user_agent(), YYB_USER_AGENT);
         assert!(qr_user_agent().contains("YYBAppClient/"), "{}", qr_user_agent());
         assert!(qr_user_agent().contains("CefView/1.0"), "{}", qr_user_agent());
+    }
+
+    #[test]
+    fn a_dead_proxy_falls_back_to_direct_for_page_fetches() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+        });
+
+        let bytes = fetch_with_proxy(
+            &url,
+            Duration::from_secs(5),
+            USER_AGENT,
+            Some("http://127.0.0.1:1"),
+        )
+        .expect("a dead proxy must fall back to a direct connection");
+        handle.join().unwrap();
+        assert_eq!(bytes, b"ok");
     }
 
     #[test]

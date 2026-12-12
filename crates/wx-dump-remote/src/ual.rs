@@ -716,6 +716,27 @@ mod tests {
     }
 
     #[test]
+    fn the_code_exchange_does_not_fall_back_to_a_direct_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let identity = test_identity();
+        let agent = crate::oauth::agent_no_redirects_with_proxy(
+            Duration::from_secs(3),
+            Some("http://127.0.0.1:1"),
+        )
+        .unwrap();
+
+        let err = exchange_code_with("SECRET-CODE", &identity.guid, &identity, &base, agent)
+            .expect_err("a dead proxy must fail the exchange");
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert!(
+            listener.accept().is_err(),
+            "the exchange must not retry a one-time code over a direct connection"
+        );
+    }
+
+    #[test]
     fn cookies_split_into_name_and_value() {
         let (name, value) = split_cookie("accesstoken=abc; Path=/; HttpOnly").unwrap();
         assert_eq!(name, "accesstoken");
