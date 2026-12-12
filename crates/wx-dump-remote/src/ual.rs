@@ -14,7 +14,7 @@ use md5::Digest as _;
 use serde::{Deserialize, Deserializer};
 
 use crate::error::{Error, Result};
-use crate::oauth::{agent, ClientIdentity, YYB_USER_AGENT};
+use crate::oauth::{agent, agent_no_redirects, ClientIdentity, YYB_USER_AGENT};
 use crate::session::UalCredentials;
 
 /// Base URL of the access service.
@@ -56,21 +56,35 @@ pub fn exchange_code(
     state: &str,
     identity: &ClientIdentity,
 ) -> Result<UalCredentials> {
+    let agent = agent_no_redirects(Duration::from_secs(20))?;
+    exchange_code_with(code, state, identity, BASE_URL, agent)
+}
+
+/// Exchanges against an explicit base and agent; tests use a loopback server
+/// so the host proxy cannot interfere.
+fn exchange_code_with(
+    code: &str,
+    state: &str,
+    identity: &ClientIdentity,
+    base: &str,
+    agent: ureq::Agent,
+) -> Result<UalCredentials> {
     let mut credentials = UalCredentials {
         login_type: "WX".to_owned(),
         ..UalCredentials::default()
     };
     let identity = identity.resolved(state);
     let mut cookies: Vec<(String, String)> = identity.cookies();
+    let mut redirected = false;
     let mut url = format!(
-        "{BASE_URL}{PATH_OAUTH}?login_type=WX&code={}&state={}",
+        "{base}{PATH_OAUTH}?login_type=WX&code={}&state={}",
         encode(code),
         encode(state)
     );
 
     for _ in 0..10 {
         let jar = cookie_jar(&cookies);
-        let mut request = crate::oauth::agent_no_redirects(Duration::from_secs(20))?
+        let mut request = agent
             .get(&url)
             .set("User-Agent", YYB_USER_AGENT)
             .set(
@@ -86,9 +100,21 @@ pub fn exchange_code(
         if !jar.is_empty() {
             request = request.set("Cookie", &jar);
         }
-        let response = request
-            .call()
-            .map_err(|err| Error::Network(format!("the token exchange failed: {err}")))?;
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let body = read_error_body(response);
+                return Err(Error::Upstream(
+                    CallbackError::new(status, &body, redirected).describe(),
+                ));
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(Error::Network(format!(
+                    "the token exchange was interrupted: {}",
+                    transport.message().unwrap_or("transport error")
+                )));
+            }
+        };
         for cookie in response.all("set-cookie") {
             if let Some((name, value)) = split_cookie(cookie) {
                 absorb(&mut credentials, &name, &value);
@@ -100,10 +126,11 @@ pub fn exchange_code(
         if location.is_empty() {
             break;
         }
+        redirected = true;
         url = if location.starts_with("http://") || location.starts_with("https://") {
             location
         } else {
-            format!("{BASE_URL}{location}")
+            format!("{base}{location}")
         };
     }
 
@@ -120,6 +147,90 @@ pub fn exchange_code(
     }
     credentials.cookies = cookies;
     Ok(credentials)
+}
+
+/// A refused OAuth hand-back, kept separate from transport failures so callers
+/// can tell "the service said no" from "the connection broke".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallbackError {
+    status: u16,
+    code: String,
+    reason: String,
+    redirected: bool,
+}
+
+impl CallbackError {
+    fn new(status: u16, body: &str, redirected: bool) -> Self {
+        let (code, reason) = parse_callback_body(body);
+        Self {
+            status,
+            code,
+            reason,
+            redirected,
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut out = format!("oauth callback {}", self.status);
+        if !self.code.is_empty() {
+            out.push_str(&format!(" ({})", self.code));
+        }
+        if !self.reason.is_empty() {
+            out.push_str(": ");
+            out.push_str(&self.reason);
+        }
+        if self.redirected {
+            out.push_str(" (after redirect)");
+        }
+        out
+    }
+}
+
+/// Pulls `code` and `msg` out of an error body; falls back to a short snippet.
+fn parse_callback_body(body: &str) -> (String, String) {
+    let trimmed = body.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let code = value
+            .get("code")
+            .map(|field| match field {
+                serde_json::Value::Number(number) => number.to_string(),
+                serde_json::Value::String(text) => text.clone(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        let reason = value
+            .get("msg")
+            .or_else(|| value.get("message"))
+            .and_then(|field| field.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if !code.is_empty() || !reason.is_empty() {
+            return (code, clip(&redact_query_values(&reason)));
+        }
+    }
+    (String::new(), clip(&redact_query_values(trimmed)))
+}
+
+fn read_error_body(response: ureq::Response) -> String {
+    let mut body = Vec::new();
+    let mut reader = std::io::Read::take(response.into_reader(), 512);
+    let _ = std::io::Read::read_to_end(&mut reader, &mut body);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+fn clip(text: &str) -> String {
+    text.chars().take(120).collect()
+}
+
+/// Removes query-string values for the one-time code and state, so an error
+/// body can never leak them into logs or the UI.
+fn redact_query_values(text: &str) -> String {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\b(code|state)=[^&\s;'"]+"#).expect("valid redaction pattern")
+    });
+    re.replace_all(text, "$1=***").into_owned()
 }
 
 /// Fetches the profile behind a token set.
@@ -514,6 +625,95 @@ fn encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn respond(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Serves one scripted response per connection and records the raw requests.
+    fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (base, seen, handle)
+    }
+
+    fn test_identity() -> ClientIdentity {
+        ClientIdentity {
+            guid: "a".repeat(32),
+            yyb_client_id: "11111111-2222-4333-8444-555555555555".to_owned(),
+            qimei36: "b".repeat(36),
+        }
+    }
+
+    fn exchange_against(base: &str) -> std::result::Result<UalCredentials, Error> {
+        let identity = test_identity();
+        let agent = crate::oauth::agent_no_redirects_direct(Duration::from_secs(5)).unwrap();
+        exchange_code_with("SECRET-CODE", &identity.guid, &identity, base, agent)
+    }
+
+    #[test]
+    fn a_callback_403_reports_status_and_reason() {
+        let body = r#"{"code":-107,"msg":"RC_NO_AUTH_ERR"}"#;
+        let (base, _seen, handle) = serve(vec![respond("403 Forbidden", body)]);
+        let err = exchange_against(&base).expect_err("a 403 must not be treated as success");
+        handle.join().unwrap();
+
+        let text = err.to_string();
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("-107"), "{text}");
+        assert!(text.contains("RC_NO_AUTH_ERR"), "{text}");
+        assert!(!text.contains("after redirect"), "{text}");
+    }
+
+    #[test]
+    fn a_callback_error_never_echoes_the_authorization_code() {
+        let body = r#"{"code":-107,"msg":"RC_NO_AUTH_ERR"}"#;
+        let (base, _seen, handle) = serve(vec![respond("403 Forbidden", body)]);
+        let err = exchange_against(&base).expect_err("a 403 must not be treated as success");
+        handle.join().unwrap();
+
+        let text = err.to_string();
+        assert!(!text.contains("SECRET-CODE"), "{text}");
+        assert!(!text.contains("code="), "{text}");
+        assert!(!text.contains("state="), "{text}");
+    }
+
+    #[test]
+    fn a_failure_after_a_redirect_is_marked_as_such() {
+        let redirect =
+            "HTTP/1.1 302 Found\r\nLocation: /cb2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned();
+        let body = r#"{"code":-107,"msg":"RC_NO_AUTH_ERR"}"#;
+        let (base, seen, handle) = serve(vec![redirect, respond("403 Forbidden", body)]);
+        let err = exchange_against(&base).expect_err("a 403 must not be treated as success");
+        handle.join().unwrap();
+
+        let text = err.to_string();
+        assert!(text.contains("after redirect"), "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "both hops must be requested");
+    }
 
     #[test]
     fn cookies_split_into_name_and_value() {

@@ -372,36 +372,43 @@ fn parse_uuid(html: &str) -> Option<String> {
 }
 
 pub(crate) fn agent(timeout: Duration) -> Result<ureq::Agent> {
-    agent_with(timeout, 5)
+    agent_with(timeout, 5, proxy_from_env().as_deref())
 }
 
 /// An agent that does not follow redirects: the token exchange must see every hop,
 /// because the credential cookies ride on the 3xx responses themselves.
 pub(crate) fn agent_no_redirects(timeout: Duration) -> Result<ureq::Agent> {
-    agent_with(timeout, 0)
+    agent_with(timeout, 0, proxy_from_env().as_deref())
 }
 
-fn agent_with(timeout: Duration, redirects: u32) -> Result<ureq::Agent> {
+/// Same as [`agent_no_redirects`], but never uses an environment proxy. Tests
+/// use it to reach a loopback server without the host proxy interfering.
+#[cfg(test)]
+pub(crate) fn agent_no_redirects_direct(timeout: Duration) -> Result<ureq::Agent> {
+    agent_with(timeout, 0, None)
+}
+
+fn agent_with(timeout: Duration, redirects: u32, proxy: Option<&str>) -> Result<ureq::Agent> {
     // rustls: pure Rust TLS, compiles for every target including Android.
     let mut builder = ureq::AgentBuilder::new()
         .timeout(timeout)
         .redirects(redirects)
         .user_agent(USER_AGENT);
     // Honour the conventional proxy variables; a shared library would have ignored them.
-    if let Some(proxy) = proxy_from_env() {
-        builder = builder.proxy(proxy);
+    if let Some(text) = proxy {
+        if let Ok(proxy) = ureq::Proxy::new(text) {
+            builder = builder.proxy(proxy);
+        }
     }
     Ok(builder.build())
 }
 
-fn proxy_from_env() -> Option<ureq::Proxy> {
+fn proxy_from_env() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         if let Some(value) = std::env::var_os(key) {
             let text = value.to_string_lossy();
             if !text.trim().is_empty() {
-                if let Ok(proxy) = ureq::Proxy::new(text.trim()) {
-                    return Some(proxy);
-                }
+                return Some(text.trim().to_owned());
             }
         }
     }
