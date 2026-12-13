@@ -256,11 +256,24 @@ fn remote_failure(command: &str, _err: &std::convert::Infallible) -> Response {
 // local operations
 // ---------------------------------------------------------------------------
 
+/// Version plus the git commit the binary was built from, so support can tell
+/// two otherwise identical `1.0.x` builds apart.
+fn build_id() -> String {
+    let commit = option_env!("WX_DUMP_GIT").unwrap_or("unknown");
+    format!("{}+{}", wx_dump_core::VERSION, commit)
+}
+
 async fn health(State(state): State<AppState>) -> Response {
     success(
         "health",
         json!({
             "version": wx_dump_core::VERSION,
+            "build": build_id(),
+            "pid": std::process::id(),
+            "exe": std::env::current_exe()
+                .ok()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
             "target": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -1924,6 +1937,24 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(value["error"]["code"], json!("invalid_argument"));
+    }
+
+    #[tokio::test]
+    async fn health_reports_the_build_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = || app(dir.path());
+
+        let (status, value, _) = call(app(), get("/api/health")).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = &value["data"];
+        assert_eq!(data["version"], json!(wx_dump_core::VERSION));
+        let build = data["build"].as_str().expect("build id");
+        assert!(
+            build.starts_with(wx_dump_core::VERSION),
+            "build id {build} must start with the crate version"
+        );
+        assert!(data["pid"].as_u64().unwrap_or(0) > 0);
+        assert!(!data["exe"].as_str().unwrap_or("").is_empty());
     }
 
     #[tokio::test]
