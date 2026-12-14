@@ -29,6 +29,7 @@ pub enum Channel {
     #[default]
     Appstore,
     /// Tencent GameAssist (手游助手), same host appid as the App Store.
+    #[serde(rename = "gameassist", alias = "game_assist")]
     GameAssist,
     /// Tencent PC Manager (电脑管家).
     Pcmgr,
@@ -505,5 +506,18 @@ mod tests {
             .extra
             .insert("renew_interval".to_owned(), (30 * 86_400).to_string());
         assert_eq!(deadline(Channel::Pcmgr, &credentials), now + 15 * 86_400);
+    }
+
+    #[test]
+    fn channel_names_persist_using_the_public_ids() {
+        assert_eq!(serde_json::to_string(&Channel::GameAssist).unwrap(), "\"gameassist\"");
+        assert_eq!(
+            serde_json::from_str::<Channel>("\"game_assist\"").unwrap(),
+            Channel::GameAssist
+        );
+        assert_eq!(
+            serde_json::from_str::<Channel>("\"gameassist\"").unwrap(),
+            Channel::GameAssist
+        );
     }
 }
