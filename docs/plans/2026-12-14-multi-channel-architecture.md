@@ -411,3 +411,34 @@ feat(remote): dispatch keepalive by channel
 - [ ] 账号按 `(provider, identity)` 区分，同一微信多渠道并存。
 - [ ] 旧账号/旧 pending 无需手工迁移即可使用。
 - [ ] `cargo test -p wx-dump-remote`、`cargo test -p wx-dump-server` 全绿。
+
+---
+
+## 16. 实施记录（2026-12-14）
+
+代码侧四个渠道全部接入完成，分发 `match` 已无 `_ =>` 兜底：新增枚举项会直接编译失败。
+
+| 渠道 | 模块 | 扫码交接 | 登录 buffer | 续期 | 状态 |
+|---|---|---|---|---|---|
+| appstore | `oauth.rs` + `ual.rs` | `pcyyb_oauth` | `pc_yyb_auth` | `pcyyb_refresh_token` → `pcyyb_check_login` | 基线不变（上游 403 单独修） |
+| gameassist | `channel/gameassist.rs` | `syzslogin/syzs_oauth` | 共享 `pc_yyb_auth` | `v3/syzs_refresh_token` → `v3/syzs_check_login` | 模块完成，未实测 |
+| qbbrowser | `channel/qbbrowser.rs` | PBProxy `WXAuth` | `kde.qq.com` GetWxLoginBuffer | PBProxy `RefreshToken` | 模块完成，未实测 |
+| pcmgr | `channel/pcmgr.rs` | `jprx.m.qq.com/data/3078/forward` | 原生服务命令 20138 | 原生服务命令 20042 | 模块完成，未实测 |
+
+已验证（单元测试）：
+
+- 每个渠道的请求形状：syzs 的查询参数与数值 state、WXAuth 的 PBProxy 帧与路由、PC Manager 的引导 KV 与包头序号、登录 buffer 的业务头与 Cookie。
+- 应答解析与拒绝码：`-109`、`40030`、gateway/business 双码、scope 缺失。
+- 票据归属校验：qbbrowser / pcmgr 的 buffer 必须在 protobuf 字段 3 里写明本渠道 host appid，否则拒收。
+- 双 buffer：两个渠道各自验证“连续两次取票是两次独立上游请求，且不共享缓存”。
+- 保活分派：四个渠道各存一个未到期的账号，`keepalive_all` 全部返回成功且不触网、不重写账号。
+- 身份与截止时间：`appstore:openid` / `gameassist:openid` / `qbbrowser:openid` / `pcmgr:<account_id>`，PC Manager 按 `renewed_at + 半区间（<15 天则 60s）`。
+
+未验证（本轮无法完成，需要真实扫码）：
+
+- 各渠道上游的换票是否真的成功（无可用授权码）。
+- 双 buffer 的上游有效性（只能验证请求确实发了两次）。
+- ManualAuth 的 ilink app id 是否需按渠道更换（§14.1）。
+- 宿主 appid 在 WMPF 启动链路是否被接受（§14.3）。
+
+依赖变化：`wx-dump-remote` 新增 `rsa = 0.9`（纯 Rust，Android 交叉编译不需要 OpenSSL），只被 pcmgr 的引导加密封装使用。

@@ -577,6 +577,35 @@ mod tests {
     }
 
     #[test]
+    fn two_buffer_requests_return_two_distinct_tickets() {
+        // ManualAuth consumes one ticket, WMPF needs an untouched second one, so a
+        // channel that caches its buffer would break every launch.
+        let first = r#"{"ret":0,"code":0,"extInfo":{"listS":{"login_buffer":{"value":["ONE"]}}}}"#;
+        let second = r#"{"ret":0,"code":0,"extInfo":{"listS":{"login_buffer":{"value":["TWO"]}}}}"#;
+        let (base, seen, handle) = serve(vec![
+            answer("200 OK", "application/json", first.as_bytes()),
+            answer("200 OK", "application/json", second.as_bytes()),
+        ]);
+        let credentials = Credentials {
+            provider: Channel::GameAssist,
+            open_id: "ow5".to_owned(),
+            access_token: "at5".to_owned(),
+            refresh_token: "rt5".to_owned(),
+            ..Credentials::default()
+        };
+        let first_buffer = fetch_login_buffer(&base, &credentials).unwrap();
+        let second_buffer = fetch_login_buffer(&base, &credentials).unwrap();
+        handle.join().unwrap();
+        assert_eq!(first_buffer, "ONE");
+        assert_eq!(second_buffer, "TWO");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "each ticket must be a separate upstream call"
+        );
+    }
+
+    #[test]
     fn the_buffer_request_carries_the_auth_business_and_openid() {
         let body = r#"{"ret":0,"code":0,"extInfo":{"listS":{"login_buffer":{"value":["QlVGRkVS"]}}}}"#;
         let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);

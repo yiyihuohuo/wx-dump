@@ -638,4 +638,60 @@ mod tests {
         assert!(matches!(err, Error::SessionExpired(_)), "{err}");
     }
 
+    /// One stored account per channel, whose credentials are far from due.
+    fn due_account(provider: Channel) -> Account {
+        let now = store::now();
+        let mut credentials = crate::session::Credentials {
+            provider,
+            open_id: format!("ow-{}", provider.id()),
+            access_token: "at".to_owned(),
+            refresh_token: "rt".to_owned(),
+            expires_at: now + 86_400,
+            expires_in: 86_400,
+            refreshed_at: now,
+            ..crate::session::Credentials::default()
+        };
+        // PC Manager renews on its own schedule instead of a token lifetime.
+        for (key, value) in [
+            ("account_id", "7".to_owned()),
+            ("loginkey", "key".to_owned()),
+            ("client_guid", "0123456789abcdef0123456789abcdef".to_owned()),
+            ("renewed_at", now.to_string()),
+            ("renew_interval", (30 * 86_400).to_string()),
+        ] {
+            credentials.extra.insert(key.to_owned(), value);
+        }
+        let session = crate::session::Session {
+            uin: 1,
+            provider,
+            credentials: Some(credentials),
+            update_time: now,
+            ..crate::session::Session::default()
+        };
+        Account {
+            provider,
+            identity: format!("{}:1", provider.id()),
+            nick_name: provider.id().to_owned(),
+            state: AccountState::Online,
+            openid: Some(format!("ow-{}", provider.id())),
+            updated_at: now,
+            session: Some(session),
+            ..Account::default()
+        }
+    }
+
+    #[test]
+    fn keepalive_skips_accounts_that_are_not_due_on_any_channel() {
+        let (_dir, remote) = remote();
+        for channel in Channel::all() {
+            remote.store().save_account(due_account(*channel)).unwrap();
+        }
+        let results = remote.keepalive_all(240);
+        assert_eq!(results.len(), Channel::all().len());
+        for result in results {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        // Not due means no network and no rewrite: every account is still there.
+        assert_eq!(remote.accounts().unwrap().len(), Channel::all().len());
+    }
 }

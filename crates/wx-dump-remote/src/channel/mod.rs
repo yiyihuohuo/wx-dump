@@ -379,4 +379,50 @@ mod tests {
         assert_eq!(qr_user_agent(spec(Channel::Appstore)), oauth::YYB_USER_AGENT);
         assert_eq!(qr_user_agent(spec(Channel::Pcmgr)), crate::http::USER_AGENT);
     }
+    #[test]
+    fn every_channel_has_its_own_identity() {
+        let now = crate::store::now();
+        let mut credentials = crate::session::Credentials {
+            provider: Channel::Appstore,
+            open_id: "ow".to_owned(),
+            expires_at: now + 3600,
+            ..crate::session::Credentials::default()
+        };
+        assert_eq!(identity(Channel::Appstore, &credentials).0, "appstore:ow");
+        assert_eq!(identity(Channel::GameAssist, &credentials).0, "gameassist:ow");
+        assert_eq!(identity(Channel::Qbbrowser, &credentials).0, "qbbrowser:ow");
+
+        credentials
+            .extra
+            .insert("account_id".to_owned(), "42".to_owned());
+        assert_eq!(identity(Channel::Pcmgr, &credentials).0, "pcmgr:42");
+
+        // Every identity carries the upstream openid too, so the API can show it.
+        for channel in Channel::all() {
+            let (_, openid) = identity(*channel, &credentials);
+            assert_eq!(openid.as_deref(), Some("ow"), "{channel:?}");
+        }
+    }
+
+    #[test]
+    fn every_channel_reports_its_own_deadline() {
+        let now = crate::store::now();
+        let mut credentials = crate::session::Credentials {
+            provider: Channel::Appstore,
+            expires_at: now + 3600,
+            ..crate::session::Credentials::default()
+        };
+        for channel in [Channel::Appstore, Channel::GameAssist, Channel::Qbbrowser] {
+            assert_eq!(deadline(channel, &credentials), now + 3600, "{channel:?}");
+        }
+        // PC Manager schedules its own renewal: no interval means a daily check.
+        credentials
+            .extra
+            .insert("renewed_at".to_owned(), now.to_string());
+        assert_eq!(deadline(Channel::Pcmgr, &credentials), now + 86_400);
+        credentials
+            .extra
+            .insert("renew_interval".to_owned(), (30 * 86_400).to_string());
+        assert_eq!(deadline(Channel::Pcmgr, &credentials), now + 15 * 86_400);
+    }
 }

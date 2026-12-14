@@ -559,6 +559,40 @@ mod tests {
     }
 
     #[test]
+    fn two_buffer_requests_return_two_distinct_tickets() {
+        // ManualAuth consumes one ticket and WMPF needs an untouched second one.
+        let ticket = |marker: &str| {
+            let mut raw = Vec::new();
+            put_bytes(&mut raw, 1, b"id");
+            put_bytes(&mut raw, 2, marker.as_bytes());
+            put_bytes(&mut raw, 3, HOST_APP_ID.as_bytes());
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw)
+        };
+        let first = ticket("ONE");
+        let second = ticket("TWO");
+        let (base, seen, handle) = serve(vec![
+            answer(
+                "200 OK",
+                "application/json",
+                serde_json::json!({ "login_buffer": first }).to_string().as_bytes(),
+            ),
+            answer(
+                "200 OK",
+                "application/json",
+                serde_json::json!({ "login_buffer": second }).to_string().as_bytes(),
+            ),
+        ]);
+        let credentials = Credentials {
+            access_token: "at".to_owned(),
+            ..Credentials::default()
+        };
+        assert_eq!(fetch_buffer(&base, &credentials).unwrap(), first);
+        assert_eq!(fetch_buffer(&base, &credentials).unwrap(), second);
+        handle.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn renewal_keeps_the_account_and_takes_the_new_token() {
         let (base, seen, handle) = serve(vec![answer(
             "200 OK",
