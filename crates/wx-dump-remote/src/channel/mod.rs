@@ -53,6 +53,12 @@ impl Channel {
             .copied()
             .find(|channel| channel.id() == value)
     }
+
+    /// Whether a login on this channel can finish today. A channel becomes available
+    /// when its module is written; the dispatch `match`es and this flag move together.
+    pub fn available(self) -> bool {
+        spec(self).available
+    }
 }
 
 /// How the OAuth `state` is drawn for one login attempt.
@@ -88,6 +94,8 @@ pub(crate) struct ChannelSpec {
     pub identity: IdentityMode,
     pub fast_login: bool,
     pub self_redirect: bool,
+    /// Whether the exchange/buffer side of the channel exists yet.
+    pub available: bool,
 }
 
 static ALL: [Channel; 4] = [
@@ -107,6 +115,7 @@ static APPSTORE: ChannelSpec = ChannelSpec {
     identity: IdentityMode::AppstoreCookies,
     fast_login: true,
     self_redirect: true,
+    available: true,
 };
 
 static GAMEASSIST: ChannelSpec = ChannelSpec {
@@ -119,6 +128,7 @@ static GAMEASSIST: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: true,
     self_redirect: true,
+    available: false,
 };
 
 static PCMGR: ChannelSpec = ChannelSpec {
@@ -131,6 +141,7 @@ static PCMGR: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
+    available: false,
 };
 
 static QQBROWSER: ChannelSpec = ChannelSpec {
@@ -143,6 +154,7 @@ static QQBROWSER: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
+    available: false,
 };
 
 /// The spec of one channel. The `match` has no fallback arm on purpose: adding a

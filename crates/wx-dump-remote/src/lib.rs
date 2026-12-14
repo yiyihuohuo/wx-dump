@@ -323,9 +323,19 @@ impl Remote {
         self.store.select_account(openid)
     }
 
+    /// Makes a remembered account current; `provider` narrows `identity` to one channel.
+    pub fn select_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
+        self.store.select_account_in(provider, identity)
+    }
+
     /// Deletes one remembered account by openid.
     pub fn delete_account_by_openid(&self, openid: &str) -> Result<bool> {
         self.store.delete_account_by_openid(openid)
+    }
+
+    /// Deletes one remembered account; `provider` narrows `identity` to one channel.
+    pub fn delete_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
+        self.store.delete_account_in(provider, identity)
     }
 
     /// Whether any account is signed in.

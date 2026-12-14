@@ -11,8 +11,8 @@ use clap::{Args, Subcommand};
 use comfy_table::{presets::UTF8_FULL, Cell, ContentArrangement, Table};
 use console::style;
 use wx_dump_remote::{
-    DownloadOptions, DownloadReport, Error as RemoteError, LoginStatus, MiniInfo, RecentItem,
-    Remote,
+    Channel, DownloadOptions, DownloadReport, Error as RemoteError, LoginStatus, MiniInfo,
+    RecentItem, Remote,
 };
 
 use crate::exit::ExitCode;
@@ -74,6 +74,10 @@ pub enum LoginMode {
         /// Also write the login QR image to this path.
         #[arg(long, value_name = "FILE")]
         qr_out: Option<PathBuf>,
+
+        /// Login channel (default: appstore).
+        #[arg(long, value_name = "CHANNEL", default_value = "appstore", value_parser = parse_channel)]
+        channel: Channel,
     },
 
     /// Check a pending QR once and exit; a confirmed scan is exchanged on the spot.
@@ -91,6 +95,10 @@ pub enum LoginMode {
 /// `ilink login` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct LoginArgs {
+    /// Login channel: appstore (default), gameassist, pcmgr or qbbrowser.
+    #[arg(long, value_name = "CHANNEL", default_value = "appstore", value_parser = parse_channel)]
+    pub channel: Channel,
+
     /// Seconds to keep polling after the QR code is shown.
     #[arg(long, default_value_t = 180)]
     pub wait: u64,
@@ -102,6 +110,14 @@ pub struct LoginArgs {
     /// Do not print the QR code to the terminal.
     #[arg(long)]
     pub no_terminal: bool,
+}
+
+/// Resolves `--channel` against the channel table, so the CLI never keeps its own list.
+fn parse_channel(value: &str) -> Result<Channel, String> {
+    Channel::from_id(value.trim()).ok_or_else(|| {
+        let known: Vec<&str> = Channel::all().iter().map(|channel| channel.id()).collect();
+        format!("unknown channel `{value}`; use one of: {}", known.join(", "))
+    })
 }
 
 /// `recent` arguments.
@@ -211,7 +227,9 @@ pub fn run(args: &IlinkArgs, cli: &Cli) -> ExitCode {
             mode,
             args: login_args,
         } => match mode {
-            Some(LoginMode::GetQr { qr_out }) => run_login_get_qr(&remote, qr_out.as_deref(), cli),
+            Some(LoginMode::GetQr { qr_out, channel }) => {
+                run_login_get_qr(&remote, qr_out.as_deref(), *channel, cli)
+            }
             Some(LoginMode::CheckQr { session, wait }) => {
                 run_login_check_qr(&remote, session, *wait, cli)
             }
@@ -293,6 +311,7 @@ fn run_status(remote: &Remote, cli: &Cli) -> ExitCode {
                     Cell::new(Key::StatusState.format(lang, &[])),
                     Cell::new(inner.state.label(false)),
                 ]);
+                table.add_row(vec![Cell::new("channel"), Cell::new(inner.provider.id())]);
                 if let Some(openid) = &inner.openid {
                     table.add_row(vec![Cell::new("openid"), Cell::new(openid)]);
                 }
@@ -316,7 +335,7 @@ fn run_status(remote: &Remote, cli: &Cli) -> ExitCode {
 // ---------------------------------------------------------------------------
 
 fn run_login(remote: &Remote, args: &LoginArgs, cli: &Cli) -> ExitCode {
-    let session = match remote.begin_login() {
+    let session = match remote.begin_login_with(args.channel) {
         Ok(session) => session,
         Err(err) => return fail("ilink login", cli, &err),
     };
@@ -420,8 +439,13 @@ fn print_login_qr(link: &str, remaining: u32) {
 ///
 /// The handle (`session`) is all `check-qr` needs, so another process — or another
 /// machine, or an AI agent — can own the polling while whoever scans does so at leisure.
-fn run_login_get_qr(remote: &Remote, qr_out: Option<&std::path::Path>, cli: &Cli) -> ExitCode {
-    let session = match remote.begin_login() {
+fn run_login_get_qr(
+    remote: &Remote,
+    qr_out: Option<&std::path::Path>,
+    channel: Channel,
+    cli: &Cli,
+) -> ExitCode {
+    let session = match remote.begin_login_with(channel) {
         Ok(session) => session,
         Err(err) => return fail("ilink login get-qr", cli, &err),
     };
@@ -443,6 +467,7 @@ fn run_login_get_qr(remote: &Remote, qr_out: Option<&std::path::Path>, cli: &Cli
     }
     let payload = serde_json::json!({
         "session": session.session_id,
+        "channel": session.product.id(),
         "qr_url": session.qr_url,
         "qr_image": image_path,
         "expires_in": session.remaining(),
@@ -547,6 +572,7 @@ fn finish_login(remote: &Remote, cli: &Cli) -> ExitCode {
         "nick_name": account.nick_name,
         "avatar": account.avatar,
         "openid": account.openid,
+        "provider": account.provider.id(),
     });
     emit_success("ilink login", cli.json, payload, |_| {
         println!(

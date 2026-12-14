@@ -811,6 +811,7 @@ fn now() -> i64 {
 fn remote_routes() -> Router<AppState> {
     Router::new()
         .route("/ilink/status", get(ilink_status))
+        .route("/ilink/channels", get(ilink_channels))
         .route("/ilink/accounts", get(ilink_accounts))
         .route("/ilink/account", delete(ilink_account_delete))
         .route("/ilink/account/select", post(ilink_account_select))
@@ -849,10 +850,58 @@ mod remote_impl {
             "statusEn": account.state.label(true),
             "online": account.state == wx_dump_remote::AccountState::Online,
             "openid": account.openid,
+            // The channel the account was signed in on, and the identity it is keyed by.
+            // App Store accounts report `appstore:<openid>`, so old callers see no change.
+            "provider": account.provider.id(),
+            "providerName": account.provider.name(),
+            "identity": account.effective_identity(),
             "lastRefreshAt": account.last_refresh_at,
             "updatedAt": account.updated_at,
             "current": current,
         })
+    }
+
+    /// Every login channel, in display order. The desktop UI builds its channel picker
+    /// from this list, so a new channel appears without a UI change.
+    pub(super) async fn channels() -> Response {
+        let items: Vec<Value> = wx_dump_remote::Channel::all()
+            .iter()
+            .map(|channel| {
+                json!({
+                    "id": channel.id(),
+                    "name": channel.name(),
+                    "available": channel.available(),
+                    "default": *channel == wx_dump_remote::Channel::default(),
+                })
+            })
+            .collect();
+        success("ilink channels", json!({ "channels": items }))
+    }
+
+    /// Reads a `product` / `channel` field, naming the valid values when it is wrong.
+    fn parse_channel(value: &str) -> Result<wx_dump_remote::Channel, String> {
+        wx_dump_remote::Channel::from_id(value.trim()).ok_or_else(|| {
+            let known: Vec<&str> = wx_dump_remote::Channel::all()
+                .iter()
+                .map(|channel| channel.id())
+                .collect();
+            format!("unknown channel `{value}`; use one of: {}", known.join(", "))
+        })
+    }
+
+    /// Splits `provider:identity` into its parts; a bare identity keeps the given provider.
+    fn split_identity(
+        value: &str,
+        provider: Option<wx_dump_remote::Channel>,
+    ) -> (Option<wx_dump_remote::Channel>, &str) {
+        match value.split_once(':') {
+            Some((prefix, rest))
+                if !rest.is_empty() && wx_dump_remote::Channel::from_id(prefix).is_some() =>
+            {
+                (wx_dump_remote::Channel::from_id(prefix), rest)
+            }
+            _ => (provider, value),
+        }
     }
 
     fn account_view(remote: &Remote) -> Value {
@@ -934,28 +983,51 @@ mod remote_impl {
 
     /// Selects which remembered account is current.
     pub(super) async fn account_select(Json(body): Json<SelectAccountBody>) -> Response {
-        let openid = body.openid.trim().to_owned();
-        if openid.is_empty() {
+        let wanted = body
+            .identity
+            .or(body.openid)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if wanted.is_empty() {
             return failure(
                 "ilink account select",
                 "invalid_argument",
-                "openid is required",
+                "identity is required",
                 None,
                 StatusCode::BAD_REQUEST,
             );
         }
-        let response_openid = openid.clone();
+        let provider = match body.provider.as_deref().map(parse_channel).transpose() {
+            Ok(provider) => provider,
+            Err(message) => {
+                return failure(
+                    "ilink account select",
+                    "invalid_argument",
+                    &message,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        };
+        // `gameassist:<openid>` is accepted in place of a separate `provider` field.
+        let (provider, identity) = split_identity(&wanted, provider);
+        let identity = identity.to_owned();
+        let response_identity = identity.clone();
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
-            remote.select_account(&openid)
+            remote.select_account_in(provider, &identity)
         })
         .await
         {
-            Ok(Ok(true)) => success("ilink account select", json!({ "selected": true, "openid": response_openid })),
+            Ok(Ok(true)) => success(
+                "ilink account select",
+                json!({ "selected": true, "openid": response_identity.clone(), "identity": response_identity }),
+            ),
             Ok(Ok(false)) => failure(
                 "ilink account select",
                 "unknown_account",
-                "no remembered account with that openid",
+                "no remembered account with that identity",
                 None,
                 StatusCode::NOT_FOUND,
             ),
@@ -992,10 +1064,10 @@ mod remote_impl {
         }
     }
 
-    /// Deletes one remembered account by openid path segment.
-    pub(super) async fn account_delete_one(Path(openid): Path<String>) -> Response {
-        let openid = openid.trim().to_owned();
-        if openid.is_empty() {
+    /// Deletes one remembered account by openid path segment. `provider:openid` works too.
+    pub(super) async fn account_delete_one(Path(wanted): Path<String>) -> Response {
+        let wanted = wanted.trim().to_owned();
+        if wanted.is_empty() {
             return failure(
                 "ilink account delete one",
                 "invalid_argument",
@@ -1004,18 +1076,27 @@ mod remote_impl {
                 StatusCode::BAD_REQUEST,
             );
         }
-        let response_openid = openid.clone();
+        let (provider, identity) = split_identity(&wanted, None);
+        let identity = identity.to_owned();
+        let (response_provider, response_identity) = (provider, identity.clone());
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
-            remote.delete_account_by_openid(&openid)
+            remote.delete_account_in(provider, &identity)
         })
         .await
         {
-            Ok(Ok(true)) => success("ilink account delete one", json!({ "deleted": true, "openid": response_openid })),
+            Ok(Ok(true)) => success(
+                "ilink account delete one",
+                json!({
+                    "deleted": true,
+                    "openid": response_identity,
+                    "provider": response_provider.map(|channel| channel.id()),
+                }),
+            ),
             Ok(Ok(false)) => failure(
                 "ilink account delete one",
                 "unknown_account",
-                "no remembered account with that openid",
+                "no remembered account with that identity",
                 None,
                 StatusCode::NOT_FOUND,
             ),
@@ -1028,12 +1109,27 @@ mod remote_impl {
         State(state): State<AppState>,
         Json(body): Json<LoginQrBody>,
     ) -> Response {
-        // The body is accepted but empty: exactly one account exists, so a login has no
-        // identity to choose. Extra fields are ignored for compatibility.
-        let _ = &body;
+        // `product` picks the channel; without it a login is an App Store login, which is
+        // what every caller before channels meant.
+        let channel = match body.product.as_deref() {
+            None => wx_dump_remote::Channel::default(),
+            Some(value) if value.trim().is_empty() => wx_dump_remote::Channel::default(),
+            Some(value) => match parse_channel(value) {
+                Ok(channel) => channel,
+                Err(message) => {
+                    return failure(
+                        "ilink login qr",
+                        "invalid_argument",
+                        &message,
+                        None,
+                        StatusCode::BAD_REQUEST,
+                    )
+                }
+            },
+        };
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
-            let session = remote.begin_login()?;
+            let session = remote.begin_login_with(channel)?;
             // Hand the caller the login image inline; a headless consumer can still show it.
             let image = remote.qr_image(&session).ok();
             Ok::<_, wx_dump_remote::Error>((session, image))
@@ -1065,6 +1161,8 @@ mod remote_impl {
                         "qrContent": session.qr_url,
                         "qrImage": image_url,
                         "expiresIn": session.remaining(),
+                        "product": session.product.id(),
+                        "channelName": session.product.name(),
                     }),
                 )
             }
@@ -1448,6 +1546,10 @@ mod remote_impl {
     #[derive(Debug, Default, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub(super) struct LoginQrBody {
+        /// Channel to log in on (`appstore`, `gameassist`, `pcmgr`, `qbbrowser`).
+        /// Absent means App Store, so old callers need no change.
+        #[serde(alias = "channel")]
+        product: Option<String>,
         /// Accepted for compatibility; a login no longer names an account.
         #[allow(dead_code)]
         login_id: Option<String>,
@@ -1468,8 +1570,13 @@ mod remote_impl {
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub(super) struct SelectAccountBody {
+        /// Channel identity as stored (`appstore:<openid>`), or a bare openid.
+        identity: Option<String>,
+        /// Older name for `identity`; still accepted.
         #[serde(alias = "open_id")]
-        openid: String,
+        openid: Option<String>,
+        /// Narrows the identity to one channel; `gameassist:<openid>` may be used instead.
+        provider: Option<String>,
     }
 
     #[derive(Debug, Default, Deserialize)]
@@ -1525,15 +1632,50 @@ mod remote_impl {
         /// Parallel package downloads (1-10); default 3.
         concurrency: Option<usize>,
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_identity_may_carry_its_channel() {
+            let (provider, identity) = split_identity("appstore:ow123", None);
+            assert_eq!(provider, Some(wx_dump_remote::Channel::Appstore));
+            assert_eq!(identity, "ow123");
+
+            // A bare identity keeps whatever the request said.
+            let (provider, identity) =
+                split_identity("ow123", Some(wx_dump_remote::Channel::Pcmgr));
+            assert_eq!(provider, Some(wx_dump_remote::Channel::Pcmgr));
+            assert_eq!(identity, "ow123");
+
+            // A prefix that is not a channel belongs to the identity.
+            let (provider, identity) = split_identity("weird:ow123", None);
+            assert_eq!(provider, None);
+            assert_eq!(identity, "weird:ow123");
+        }
+
+        #[test]
+        fn an_unknown_channel_names_the_known_ones() {
+            let message = parse_channel("syzs").unwrap_err();
+            assert!(message.contains("appstore"), "{message}");
+            assert!(message.contains("qbbrowser"), "{message}");
+            assert_eq!(
+                parse_channel(" gameassist ").unwrap(),
+                wx_dump_remote::Channel::GameAssist
+            );
+        }
+    }
 }
 
 #[cfg(feature = "remote")]
 use remote_impl::{
     account_delete as ilink_account_delete, account_delete_one as ilink_account_delete_one,
     account_keepalive as ilink_account_keepalive, account_select as ilink_account_select,
-    accounts as ilink_accounts, download as ilink_download, icon as ilink_icon,
-    info as ilink_info, login_check as ilink_login_check, login_qr as ilink_login_qr,
-    qr_svg as ilink_qr_svg, recent as ilink_recent, status as ilink_status,
+    accounts as ilink_accounts, channels as ilink_channels, download as ilink_download,
+    icon as ilink_icon, info as ilink_info, login_check as ilink_login_check,
+    login_qr as ilink_login_qr, qr_svg as ilink_qr_svg, recent as ilink_recent,
+    status as ilink_status,
 };
 
 #[cfg(test)]
@@ -2009,6 +2151,48 @@ mod tests {
         let (status, value, _) = call(app(), get("/api/health?key=wrong")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(value["error"]["code"], json!("unauthorized"));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
+    async fn the_channel_list_comes_from_the_channel_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, value, _) = call(app(dir.path()), get("/api/ilink/channels")).await;
+        assert_eq!(status, StatusCode::OK);
+        let channels = value["data"]["channels"].as_array().unwrap();
+        assert_eq!(channels[0]["id"], json!("appstore"));
+        assert_eq!(channels[0]["default"], json!(true));
+        assert_eq!(channels[0]["available"], json!(true));
+        let ids: Vec<&str> = channels
+            .iter()
+            .filter_map(|channel| channel["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"gameassist"), "{ids:?}");
+        assert!(ids.contains(&"pcmgr"), "{ids:?}");
+        assert!(ids.contains(&"qbbrowser"), "{ids:?}");
+        assert_eq!(
+            channels
+                .iter()
+                .filter(|channel| channel["default"] == json!(true))
+                .count(),
+            1,
+            "exactly one channel is the default"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
+    async fn a_qr_login_refuses_an_unknown_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, value, _) = call(
+            app(dir.path()),
+            post_json("/api/ilink/login/qr", json!({ "product": "nope" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], json!("invalid_argument"));
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("appstore"), "{message}");
     }
 
     #[tokio::test]
