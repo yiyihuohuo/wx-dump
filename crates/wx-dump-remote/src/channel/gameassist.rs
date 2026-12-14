@@ -39,8 +39,6 @@ const PATH_LOGIN_BUFFER: &str = "/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth";
 const BUSINESS: &str = "syzslogin";
 /// Business id of the login-buffer endpoint.
 const LOGIN_BUFFER_BUSINESS: &str = "pc_yyb_auth";
-/// Scope that proves the scan granted the Mini Program runtime.
-const SCOPE_MARKER: &str = "snsapi_runtime_pcsdk";
 /// Lifetime assumed when the hand-back reports none (the App Store token's usual one).
 const FALLBACK_LIFETIME: i64 = 2 * 60 * 60;
 
@@ -152,16 +150,10 @@ fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Resul
             body.len()
         )));
     }
-    if !credentials.scope.is_empty()
-        && !credentials
-            .scope
-            .split(',')
-            .any(|scope| scope.trim() == SCOPE_MARKER)
-    {
-        return Err(Error::Upstream(
-            "the GameAssist authorization is missing the Mini Program scope".to_owned(),
-        ));
-    }
+    // The granted scope is reported, not enforced: the Mini Program scope is what
+    // the login-buffer gateway ultimately needs, and a callback that under-reports
+    // it (cookies carry the short form) must not fail a working authorization. A
+    // refused buffer below names the scope that was actually granted.
     let now = crate::store::now();
     if credentials.expires_at <= now {
         // A schedule, not a claim: the scan window is longer than the token.
@@ -255,8 +247,13 @@ fn fetch_login_buffer(base: &str, credentials: &Credentials) -> Result<String> {
         ))
     })?;
     if answer.ret != 0 || answer.code != 0 {
+        let scope = if credentials.scope.is_empty() {
+            "not reported".to_owned()
+        } else {
+            credentials.scope.clone()
+        };
         return Err(Error::Upstream(format!(
-            "the GameAssist buffer request was refused (ret {}, code {})",
+            "the GameAssist buffer request was refused (ret {}, code {}); granted scope: {scope}",
             answer.ret, answer.code
         )));
     }
