@@ -150,7 +150,31 @@ pub fn wrap_packet_with(
     cmd_id: u32,
     seq: u32,
 ) -> Vec<u8> {
-    let header = wpkg_header(uin, session_id, server_id, encrypt_type);
+    wrap_packet_with_bytes(
+        frame,
+        uin,
+        session_id.as_bytes(),
+        server_id,
+        encrypt_type,
+        cmd_id,
+        seq,
+    )
+}
+
+/// Same packet, but the device field is raw bytes.
+///
+/// ManualAuth must carry the device id from the login buffer in WPKG field 24, and that
+/// value is binary, so the auth endpoints take bytes rather than the app id string.
+pub fn wrap_packet_with_bytes(
+    frame: &[u8],
+    uin: u64,
+    device: &[u8],
+    server_id: &[u8],
+    encrypt_type: u32,
+    cmd_id: u32,
+    seq: u32,
+) -> Vec<u8> {
+    let header = wpkg_header(uin, device, server_id, encrypt_type);
     let mut payload = Vec::with_capacity(header.len() + frame.len() + 16);
     payload.extend_from_slice(&header);
     payload.push(0);
@@ -206,7 +230,7 @@ fn encode_header(header: &RequestHeader<'_>) -> Vec<u8> {
     out
 }
 
-fn wpkg_header(uin: u64, session_id: &str, server_id: &[u8], encrypt_type: u32) -> Vec<u8> {
+fn wpkg_header(uin: u64, device: &[u8], server_id: &[u8], encrypt_type: u32) -> Vec<u8> {
     // Numeric fields 1..30 (with gaps), exactly as the reference emits them.
     let numeric: [(u64, u64); 24] = [
         (1, 1),
@@ -242,12 +266,12 @@ fn wpkg_header(uin: u64, session_id: &str, server_id: &[u8], encrypt_type: u32) 
         out.extend_from_slice(&varint(*value));
     }
     out.push(0);
-    // Length-delimited fields, in tag order: 14 (empty), 24 (session id), 27 (server id).
+    // Length-delimited fields, in tag order: 14 (empty), 24 (device), 27 (server id).
     out.push(14);
     out.extend_from_slice(&varint(0));
     out.push(24);
-    out.extend_from_slice(&varint(session_id.len() as u64));
-    out.extend_from_slice(session_id.as_bytes());
+    out.extend_from_slice(&varint(device.len() as u64));
+    out.extend_from_slice(device);
     out.push(27);
     out.extend_from_slice(&varint(server_id.len() as u64));
     out.extend_from_slice(server_id);
