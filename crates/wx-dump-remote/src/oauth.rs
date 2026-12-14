@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::channel::{self, Channel};
 use crate::error::{Error, Result};
 use crate::store::now;
 
@@ -22,12 +23,8 @@ pub(crate) use crate::http::{
     agent_no_redirects_direct, agent_no_redirects_with_proxy, fetch_with_proxy, USER_AGENT,
 };
 
-/// Application id the desktop App Store client authorizes as.
-const OAUTH_APP_ID: &str = concat!("wxd44977", "328b36e647");
-/// Where the QR page hands the scan back to.
-const OAUTH_REDIRECT_URI: &str = "https://yybadaccess.3g.qq.com/pc_yyb/pcyyb_oauth?login_type=WX";
 /// Page that renders a login QR.
-const QR_CONNECT_URL: &str = "https://open.weixin.qq.com/connect/qrconnect";
+pub(crate) const QR_CONNECT_URL: &str = "https://open.weixin.qq.com/connect/qrconnect";
 /// Long-poll endpoint that reports the scan state.
 const QR_LONG_POLL_URL: &str = "https://long.open.weixin.qq.com/connect/l/qrconnect";
 /// Base of the rendered QR bitmaps.
@@ -77,6 +74,16 @@ impl ClientIdentity {
         }
     }
 
+    /// Builds the identity around an already drawn `guid`, which is also the
+    /// OAuth `state`.
+    pub(crate) fn for_guid(guid: String) -> Self {
+        Self {
+            guid,
+            yyb_client_id: random_uuid(),
+            qimei36: random_hex(18),
+        }
+    }
+
     /// Fills whatever a session persisted by an older build did not record.
     ///
     /// Sessions written before the identity existed only have a `state`; that
@@ -113,7 +120,7 @@ impl ClientIdentity {
             ("qimei36", self.qimei36.as_str()),
             ("pkgname", ""),
             ("from_channel", ""),
-            ("appid", OAUTH_APP_ID),
+            ("appid", channel::spec(Channel::Appstore).appid),
             ("login_from", "platform_login"),
             ("login_method", "fast_login"),
             ("channel", YYB_CHANNEL),
@@ -133,7 +140,7 @@ impl ClientIdentity {
 }
 
 /// Lowercase hex string of `bytes` random bytes.
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     use rand::RngCore as _;
     let mut buffer = vec![0u8; bytes];
     rand::rngs::OsRng.fill_bytes(&mut buffer);
@@ -141,7 +148,7 @@ fn random_hex(bytes: usize) -> String {
 }
 
 /// A random version-4 UUID in the canonical 8-4-4-4-12 form.
-fn random_uuid() -> String {
+pub(crate) fn random_uuid() -> String {
     use rand::RngCore as _;
     let mut raw = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut raw);
@@ -170,9 +177,15 @@ pub struct LoginSession {
     pub qr_url: String,
     /// OAuth state parameter, echoed back by the confirm page.
     ///
-    /// This is the identity `guid`: the access service refuses a hand-back
-    /// whose `state` and `guid` cookie differ.
+    /// For the App Store this is also the identity `guid`; other channels only
+    /// echo it back.
     pub state: String,
+    /// Channel this attempt belongs to.
+    #[serde(default)]
+    pub product: Channel,
+    /// Random client id some channels send alongside the code (PC Manager).
+    #[serde(default)]
+    pub client_guid: String,
     /// Client identity cookies this attempt presents to the access service.
     #[serde(default)]
     pub identity: ClientIdentity,
@@ -226,35 +239,18 @@ impl LoginStatus {
     }
 }
 
-/// Builds the QR page URL for one login attempt.
-///
-/// `state` is the attempt's 32-character guid; the page echoes it back on the
-/// hand-back, where it must match the `guid` cookie.
+/// Builds the QR page URL for one login attempt (App Store compatibility).
 pub(crate) fn oauth_url(state: &str) -> String {
-    format!(
-        "{QR_CONNECT_URL}?appid={OAUTH_APP_ID}&redirect_uri={}&response_type=code&scope={}&self_redirect=true&state={state}&fast_login=1",
-        percent_encode(OAUTH_REDIRECT_URI),
-        percent_encode("snsapi_login,snsapi_runtime_pcsdk"),
-    )
+    channel::qr_url(channel::spec(Channel::Appstore), state)
 }
 
-/// User agent the QR page is fetched with.
-///
-/// Kept as a function so a test can assert the page and the hand-back present
-/// the same client without touching the network.
-fn qr_user_agent() -> &'static str {
-    YYB_USER_AGENT
-}
+/// Starts a login on one channel.
+pub fn begin_with(channel: Channel, login_id: Option<&str>) -> Result<LoginSession> {
+    let spec = channel::spec(channel);
+    let (state, client_guid, identity) = channel::new_state(spec);
+    let url = channel::qr_url(spec, &state);
 
-/// Starts a login: fetches a QR uuid and the bitmap URL for it.
-pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
-    // The desktop client uses one 32-character hex guid for both the `state`
-    // query value and the `guid` cookie of the hand-back.
-    let identity = ClientIdentity::generate();
-    let state = identity.guid.clone();
-    let url = oauth_url(&state);
-
-    let body = get_with_user_agent(&url, Duration::from_secs(20), qr_user_agent())?;
+    let body = get_with_user_agent(&url, Duration::from_secs(20), channel::qr_user_agent(spec))?;
     let html = String::from_utf8_lossy(&body);
     let uuid = parse_uuid(&html)
         .ok_or_else(|| Error::Protocol("the QR page did not contain a login uuid".to_owned()))?;
@@ -264,10 +260,17 @@ pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
         login_id: login_id.map(str::to_owned),
         qr_url: format!("{QR_IMAGE_BASE}{uuid}"),
         state,
+        product: channel,
+        client_guid,
         identity,
         started_at: now(),
         expires_in: QR_LIFETIME,
     })
+}
+
+/// Starts an App Store login; kept for callers that predate channels.
+pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
+    begin_with(Channel::Appstore, login_id)
 }
 
 /// Downloads the QR bitmap.
@@ -381,7 +384,7 @@ fn now_millis() -> i64 {
 }
 
 /// Percent-encodes one query value, leaving the characters the upstream expects.
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -434,10 +437,11 @@ mod tests {
 
     #[test]
     fn the_qr_page_presents_the_same_client_as_the_hand_back() {
-        // One constant means the page and the exchange can never drift apart.
-        assert_eq!(qr_user_agent(), YYB_USER_AGENT);
-        assert!(qr_user_agent().contains("YYBAppClient/"), "{}", qr_user_agent());
-        assert!(qr_user_agent().contains("CefView/1.0"), "{}", qr_user_agent());
+        // One spec means the page and the exchange can never drift apart.
+        let agent = channel::qr_user_agent(channel::spec(Channel::Appstore));
+        assert_eq!(agent, YYB_USER_AGENT);
+        assert!(agent.contains("YYBAppClient/"), "{agent}");
+        assert!(agent.contains("CefView/1.0"), "{agent}");
     }
 
     #[test]
@@ -497,6 +501,8 @@ mod tests {
             login_id: None,
             qr_url: String::new(),
             state: String::new(),
+            product: Channel::Appstore,
+            client_guid: String::new(),
             identity: ClientIdentity::default(),
             started_at: now() - 60,
             expires_in: 240,
@@ -542,7 +548,7 @@ mod tests {
             .any(|(name, value)| name == "channel" && value == "2100100012"));
         assert!(cookies
             .iter()
-            .any(|(name, value)| name == "appid" && value == OAUTH_APP_ID));
+            .any(|(name, value)| name == "appid" && value == channel::spec(Channel::Appstore).appid));
     }
 
     #[test]

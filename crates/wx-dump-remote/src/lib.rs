@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod account;
 pub mod challenge;
+pub mod channel;
 pub mod error;
 pub(crate) mod http;
 pub mod ilink;
@@ -42,6 +43,7 @@ pub mod ual;
 pub mod wxa;
 
 pub use account::{Account, AccountState};
+pub use channel::Channel;
 pub use error::{Error, Result};
 pub use meta::{MetaCache, ProgramMeta};
 pub use oauth::{LoginSession, LoginStatus};
@@ -123,13 +125,18 @@ impl Remote {
     /// Pending logins whose QR window has already closed are dropped here, so a night of
     /// abandoned modals does not pile up files.
     pub fn begin_login(&self) -> Result<LoginSession> {
+        self.begin_login_with(Channel::Appstore)
+    }
+
+    /// Starts a login on one channel.
+    pub fn begin_login_with(&self, channel: Channel) -> Result<LoginSession> {
         let now = store::now();
         for pending in self.store.pending()? {
             if pending.started_at + pending.expires_in as i64 + 60 < now {
                 self.store.forget_pending(&pending.session_id);
             }
         }
-        let session = oauth::begin(Some("default"))?;
+        let session = oauth::begin_with(channel, Some("default"))?;
         self.store.remember_pending(&session)?;
         Ok(session)
     }
