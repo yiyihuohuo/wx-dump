@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub mod account;
 pub mod challenge;
 pub mod error;
+pub(crate) mod http;
 pub mod ilink;
 pub mod meta;
 pub mod oauth;
