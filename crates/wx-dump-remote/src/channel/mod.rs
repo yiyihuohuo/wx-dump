@@ -12,6 +12,9 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod gameassist;
+pub(crate) mod qbbrowser;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use crate::error::{Error, Result};
 use crate::oauth::{self, ClientIdentity, LoginSession};
@@ -156,7 +159,7 @@ static QQBROWSER: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
-    available: false,
+    available: true,
 };
 
 /// The spec of one channel. The `match` has no fallback arm on purpose: adding a
@@ -252,6 +255,7 @@ pub(crate) fn exchange(
     match channel {
         Channel::Appstore => crate::ual::exchange_code(code, &session.state, &session.identity),
         Channel::GameAssist => gameassist::exchange(code, session),
+        Channel::Qbbrowser => qbbrowser::exchange(code, session),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -270,6 +274,7 @@ pub(crate) fn hydrate(channel: Channel, credentials: &mut Credentials) -> Result
             }
         }
         Channel::GameAssist => gameassist::hydrate(credentials),
+        Channel::Qbbrowser => qbbrowser::hydrate(credentials),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -284,6 +289,7 @@ pub(crate) fn login_buffer(
     match channel {
         Channel::Appstore => crate::ual::login_buffer(device, credentials),
         Channel::GameAssist => gameassist::login_buffer(credentials, device),
+        Channel::Qbbrowser => qbbrowser::login_buffer(credentials, device),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -302,6 +308,7 @@ pub(crate) fn refresh(channel: Channel, credentials: &mut Credentials) -> Result
             Ok(())
         }
         Channel::GameAssist => gameassist::refresh(credentials),
+        Channel::Qbbrowser => qbbrowser::refresh(credentials),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -311,6 +318,7 @@ pub(crate) fn deadline(channel: Channel, credentials: &Credentials) -> i64 {
     match channel {
         Channel::Appstore => credentials.expires_at,
         Channel::GameAssist => gameassist::deadline(credentials),
+        Channel::Qbbrowser => qbbrowser::deadline(credentials),
         _ => 0,
     }
 }
@@ -323,6 +331,7 @@ pub(crate) fn identity(channel: Channel, credentials: &Credentials) -> (String, 
             (format!("appstore:{}", credentials.open_id), openid)
         }
         Channel::GameAssist => gameassist::identity(credentials),
+        Channel::Qbbrowser => qbbrowser::identity(credentials),
         _ => (String::new(), None),
     }
 }

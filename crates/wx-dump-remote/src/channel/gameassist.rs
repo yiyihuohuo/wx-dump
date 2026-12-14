@@ -508,62 +508,8 @@ where
 mod tests {
     use super::*;
 
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-
-    /// Serves one scripted response per connection and records the raw requests.
-    fn serve(
-        responses: Vec<String>,
-    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let requests = Arc::clone(&seen);
-        let handle = std::thread::spawn(move || {
-            for response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let request = read_request(&mut stream);
-                requests.lock().unwrap().push(request);
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (base, seen, handle)
-    }
-
-    /// Reads a whole request (headers plus body), so writing the answer cannot
-    /// race the client still sending its body.
-    fn read_request(stream: &mut std::net::TcpStream) -> String {
-        let mut raw = Vec::new();
-        let mut buffer = [0u8; 4096];
-        loop {
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            raw.extend_from_slice(&buffer[..read]);
-            let text = String::from_utf8_lossy(&raw).to_string();
-            let Some(split) = text.find("\r\n\r\n") else {
-                continue;
-            };
-            let head = &text[..split];
-            let length = head
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            if raw.len() >= split + 4 + length {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&raw).to_string()
-    }
+    use crate::channel::testing::{answer, serve, text};
+    use std::time::Duration;
 
     fn agent() -> ureq::Agent {
         http::agent_no_redirects_direct(Duration::from_secs(5)).unwrap()
@@ -572,11 +518,7 @@ mod tests {
     #[test]
     fn the_envelope_yields_the_token_set_and_profile() {
         let body = r#"{"code":0,"userInfo":{"openId":"ow1","accessToken":"at1","refreshToken":"rt1","loginType":"WX","scope":"snsapi_login,snsapi_runtime_pcsdk","expiresIn":7200,"username":"玩家"}}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let (base, seen, handle) = serve(vec![response]);
+        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let credentials = exchange_at(&base, "CODE", "49.5774", agent()).unwrap();
         handle.join().unwrap();
 
@@ -588,7 +530,7 @@ mod tests {
         assert!(credentials.expires_at > crate::store::now());
         assert_eq!(credentials.extra.get("nickname").unwrap(), "玩家");
 
-        let request = seen.lock().unwrap()[0].clone();
+        let request = text(&seen, 0);
         assert!(request.starts_with("GET /syzslogin/syzs_oauth?"), "{request}");
         assert!(request.contains("login_type=wx"), "{request}");
         assert!(request.contains("state=49.5774"), "{request}");
@@ -602,12 +544,8 @@ mod tests {
 
     #[test]
     fn credential_cookies_are_harvested_across_redirects() {
-        let first = "HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Path=/\r\nSet-Cookie: accesstoken=at2; Path=/\r\nSet-Cookie: refreshtoken=rt2; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/\r\nSet-Cookie: expires_in=3600; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
-        let page = "<html>done</html>";
-        let second = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-            page.len()
-        );
+        let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Path=/\r\nSet-Cookie: accesstoken=at2; Path=/\r\nSet-Cookie: refreshtoken=rt2; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/\r\nSet-Cookie: expires_in=3600; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let second = answer("200 OK", "text/html", b"<html>done</html>");
         let (base, seen, handle) = serve(vec![first, second]);
         let credentials = exchange_at(&base, "CODE", "12.5", agent()).unwrap();
         handle.join().unwrap();
@@ -617,7 +555,10 @@ mod tests {
         assert_eq!(credentials.refresh_token, "rt2");
         assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
         assert!(credentials.expires_at > crate::store::now());
-        assert!(seen.lock().unwrap()[1].contains("Cookie: openid=ow2"), "the jar is sent back");
+        assert!(
+            text(&seen, 1).contains("Cookie: openid=ow2"),
+            "the jar is sent back"
+        );
     }
 
     #[test]
@@ -629,11 +570,7 @@ mod tests {
     #[test]
     fn a_refusal_reports_the_business_code() {
         let body = r#"{"code":-109,"msg":"params invalid"}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let (base, _, handle) = serve(vec![response]);
+        let (base, _, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let error = exchange_at(&base, "CODE", "12.5", agent()).unwrap_err();
         handle.join().unwrap();
         assert!(error.to_string().contains("-109"), "{error}");
@@ -642,11 +579,7 @@ mod tests {
     #[test]
     fn the_buffer_request_carries_the_auth_business_and_openid() {
         let body = r#"{"ret":0,"code":0,"extInfo":{"listS":{"login_buffer":{"value":["QlVGRkVS"]}}}}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let (base, seen, handle) = serve(vec![response]);
+        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let credentials = Credentials {
             provider: Channel::GameAssist,
             open_id: "ow3".to_owned(),
@@ -658,27 +591,20 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(buffer, "QlVGRkVS");
 
-        let request = seen.lock().unwrap()[0].clone();
-        assert!(request.starts_with("POST /pc_yyb_auth/pcyyb_get_wx_login_buffer_auth"), "{request}");
+        let request = text(&seen, 0);
+        assert!(
+            request.starts_with("POST /pc_yyb_auth/pcyyb_get_wx_login_buffer_auth"),
+            "{request}"
+        );
         assert!(request.contains("Ual-Access-Businessid: pc_yyb_auth"), "{request}");
         assert!(
             request.contains("Cookie: openid=ow3; accesstoken=at3; refreshtoken=rt3"),
             "{request}"
         );
-    }
-
-    #[test]
-    fn the_buffer_body_uses_the_openid_for_both_identity_fields() {
         // The reference client sends the openid as unionid and user_id, user_type 0.
-        let payload = serde_json::json!({
-            "extInfo": {"listS": {
-                "unionid": {"value": ["ow4"]},
-                "user_id": {"value": ["ow4"]},
-                "access_token": {"value": ["at4"]},
-            }, "listI": {"user_type": {"value": [0]}}}
-        });
-        assert_eq!(payload["extInfo"]["listS"]["user_id"]["value"][0], "ow4");
-        assert_eq!(payload["extInfo"]["listS"]["unionid"]["value"][0], "ow4");
+        let payload: serde_json::Value = serde_json::from_slice(&crate::channel::testing::body(&seen, 0)).unwrap();
+        assert_eq!(payload["extInfo"]["listS"]["user_id"]["value"][0], "ow3");
+        assert_eq!(payload["extInfo"]["listS"]["unionid"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listI"]["user_type"]["value"][0], 0);
     }
 }
