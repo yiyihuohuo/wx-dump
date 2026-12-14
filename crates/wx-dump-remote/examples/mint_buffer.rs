@@ -6,11 +6,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let remote = Remote::open_at(root)?;
     let mut account = remote.account()?.ok_or("account missing")?;
     let mut session = account.session.clone().ok_or("session missing")?;
-    let mut credentials = session.ual.clone().ok_or("OAuth credentials missing")?;
+    let mut credentials = session.credentials.clone().ok_or("OAuth credentials missing")?;
 
     wx_dump_remote::ual::refresh_token(&mut credentials)?;
     let buffer = wx_dump_remote::ual::login_buffer("default", &credentials)?;
-    session.ual = Some(credentials);
+    session.credentials = Some(credentials);
     session.login_buffer = buffer;
     account.session = Some(session);
     account.state = AccountState::Online;

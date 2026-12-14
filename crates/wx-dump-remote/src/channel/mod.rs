@@ -11,7 +11,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::oauth::{self, ClientIdentity};
+use crate::error::{Error, Result};
+use crate::oauth::{self, ClientIdentity, LoginSession};
+use crate::session::Credentials;
 
 /// One way to authorize an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -210,6 +212,98 @@ pub(crate) fn qr_user_agent(spec: &ChannelSpec) -> &'static str {
     match spec.identity {
         IdentityMode::AppstoreCookies => oauth::YYB_USER_AGENT,
         IdentityMode::None => crate::http::USER_AGENT,
+    }
+}
+
+/// Display profile a channel exchange reports, when it reports one.
+#[derive(Debug, Default)]
+pub(crate) struct Profile {
+    pub nick_name: String,
+    pub avatar: String,
+}
+
+fn not_implemented(channel: Channel) -> Error {
+    Error::InvalidArgument(format!(
+        "the {} channel is not implemented yet",
+        channel.id()
+    ))
+}
+
+/// Turns the confirmed scan into channel credentials.
+pub(crate) fn exchange(
+    channel: Channel,
+    code: &str,
+    session: &LoginSession,
+) -> Result<Credentials> {
+    match channel {
+        Channel::Appstore => crate::ual::exchange_code(code, &session.state, &session.identity),
+        _ => Err(not_implemented(channel)),
+    }
+}
+
+/// Optional post-exchange step: renew once and fetch the display profile.
+pub(crate) fn hydrate(channel: Channel, credentials: &mut Credentials) -> Result<Profile> {
+    match channel {
+        Channel::Appstore => {
+            let _ = crate::ual::refresh_token(credentials);
+            match crate::ual::user_profile(credentials) {
+                Ok(profile) => Ok(Profile {
+                    nick_name: profile.nick_name,
+                    avatar: profile.avatar,
+                }),
+                Err(_) => Ok(Profile::default()),
+            }
+        }
+        _ => Err(not_implemented(channel)),
+    }
+}
+
+/// Fetches one login buffer. Every channel must support being called twice:
+/// the first ticket is consumed by ManualAuth, the second is kept for WMPF.
+pub(crate) fn login_buffer(
+    channel: Channel,
+    credentials: &Credentials,
+    device: &str,
+) -> Result<String> {
+    match channel {
+        Channel::Appstore => crate::ual::login_buffer(device, credentials),
+        _ => Err(not_implemented(channel)),
+    }
+}
+
+/// Renews credentials without a new scan.
+pub(crate) fn refresh(channel: Channel, credentials: &mut Credentials) -> Result<()> {
+    match channel {
+        Channel::Appstore => {
+            if let Err(refresh_err) = crate::ual::refresh_token(credentials) {
+                crate::ual::check_login(credentials).map_err(|check_err| {
+                    Error::Upstream(format!(
+                        "keepalive refresh failed ({refresh_err}); check login failed ({check_err})"
+                    ))
+                })?;
+            }
+            Ok(())
+        }
+        _ => Err(not_implemented(channel)),
+    }
+}
+
+/// Unix second the credentials should be renewed at.
+pub(crate) fn deadline(channel: Channel, credentials: &Credentials) -> i64 {
+    match channel {
+        Channel::Appstore => credentials.expires_at,
+        _ => 0,
+    }
+}
+
+/// Channel-scoped identity and the upstream openid, when there is one.
+pub(crate) fn identity(channel: Channel, credentials: &Credentials) -> (String, Option<String>) {
+    match channel {
+        Channel::Appstore => {
+            let openid = (!credentials.open_id.is_empty()).then(|| credentials.open_id.clone());
+            (format!("appstore:{}", credentials.open_id), openid)
+        }
+        _ => (String::new(), None),
     }
 }
 

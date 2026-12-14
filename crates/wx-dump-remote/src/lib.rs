@@ -183,33 +183,32 @@ impl Remote {
         Ok(status)
     }
 
-    /// Turns a confirmed scan into the stored account: tokens, profile, buffer, ManualAuth.
+    /// Turns a confirmed scan into the stored account: credentials, profile, buffer, ManualAuth.
     fn finalize_login(&self, session: &LoginSession, code: &str) -> Result<()> {
-        let mut credentials = ual::exchange_code(code, &session.state, &session.identity)?;
-        let _ = ual::refresh_token(&mut credentials);
-        let profile = ual::user_profile(&credentials).ok();
+        let mut credentials = channel::exchange(session.product, code, session)?;
+        let profile = channel::hydrate(session.product, &mut credentials)?;
         // A login buffer is one-shot. ManualAuth redeems the first ticket to
         // establish the dump session; WMPF needs a second, untouched ticket.
-        let auth_buffer = ual::login_buffer("default", &credentials)?;
+        let auth_buffer = channel::login_buffer(session.product, &credentials, "default")?;
         let outcome = ilink::auth::manual_auth(&auth_buffer, "default")?;
-        let launch_buffer = ual::login_buffer("default", &credentials)?;
-        let mut session = outcome.session;
-        session.ual = Some(credentials);
-        session.login_buffer = auth_buffer;
-        session.launch_buffer = launch_buffer;
+        let launch_buffer = channel::login_buffer(session.product, &credentials, "default")?;
+        let (identity, openid) = channel::identity(session.product, &credentials);
+        let mut ilink_session = outcome.session;
+        ilink_session.provider = session.product;
+        ilink_session.credentials = Some(credentials);
+        ilink_session.login_buffer = auth_buffer;
+        ilink_session.launch_buffer = launch_buffer;
         let account = Account {
-            nick_name: clean_nick(profile.as_ref().map(|p| p.nick_name.as_str()).unwrap_or("")),
-            avatar: profile.map(|p| p.avatar.clone()).unwrap_or_default(),
+            provider: session.product,
+            identity,
+            nick_name: clean_nick(&profile.nick_name),
+            avatar: profile.avatar,
             state: AccountState::Online,
-            openid: session
-                .ual
-                .as_ref()
-                .map(|ual| ual.open_id.clone())
-                .filter(|openid| !openid.is_empty()),
+            openid,
             device: "default".to_owned(),
             last_refresh_at: store::now(),
             updated_at: store::now(),
-            session: Some(session),
+            session: Some(ilink_session),
         };
         self.store.save_account(account)
     }
@@ -226,7 +225,7 @@ impl Remote {
             Some(id) if !id.trim().is_empty() => id.clone(),
             _ => "current".to_owned(),
         };
-        let account_lock = keepalive_lock(&openid);
+        let account_lock = keepalive_lock(&format!("{}:{openid}", current.provider.id()));
         let _guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
         let mut account = self.store.account()?
             .ok_or_else(|| Error::InvalidArgument("no signed-in account to keep alive".to_owned()))?;
@@ -246,11 +245,11 @@ impl Remote {
                 Some(id) if !id.trim().is_empty() => Some(id.clone()),
                 _ => None,
             }.or_else(|| account.session.as_ref()
-                .and_then(|session| session.ual.as_ref())
+                .and_then(|session| session.credentials.as_ref())
                 .map(|ual| ual.open_id.clone())
                 .filter(|id| !id.trim().is_empty()))
                 .unwrap_or_else(|| "unknown".to_owned());
-            let account_lock = keepalive_lock(&openid);
+            let account_lock = keepalive_lock(&format!("{}:{openid}", account.provider.id()));
             let guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
             let result = self.keepalive_account(&mut account, ahead_secs).map(|()| account.clone());
             drop(guard);
@@ -263,32 +262,27 @@ impl Remote {
         let now = store::now();
         let session = account.session.clone()
             .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
-        let mut credentials = session.ual.clone()
-            .ok_or_else(|| Error::InvalidArgument("account has no UAL credentials".to_owned()))?;
+        let mut credentials = session.credentials.clone()
+            .ok_or_else(|| Error::InvalidArgument("account has no channel credentials".to_owned()))?;
 
-        let deadline = credentials.expires_at.max(session.update_time + credentials.expires_in);
+        let provider = credentials.provider;
+        let deadline = channel::deadline(provider, &credentials)
+            .max(session.update_time + credentials.expires_in);
         if deadline > now + ahead_secs {
             // Nothing to do yet; the server checks often and refreshes early,
             // not on a fixed "rotate every tick" schedule.
             return Ok(());
         }
 
-        // Match YYB-Go-Enhanced's verified -109 handling: refresh first; -109 is
-        // a wrapper that must be followed by exactly one correctly signed
-        // check_login before declaring failure.
-        if let Err(refresh_err) = ual::refresh_token(&mut credentials) {
-            if let Err(check_err) = ual::check_login(&mut credentials) {
-                return Err(Error::Upstream(format!(
-                    "keepalive refresh failed ({refresh_err}); check login failed ({check_err})"
-                )));
-            }
-        }
+        // The channel knows its own renewal chain (App Store: refresh, then one
+        // signed check-login when the gateway wraps the rejection with -109).
+        channel::refresh(provider, &mut credentials)?;
 
         // Save the rotated credentials BEFORE doing any further network work.
         // A later buffer failure must never lose the new access token.
         let mut session = account.session.take()
             .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
-        session.ual = Some(credentials.clone());
+        session.credentials = Some(credentials.clone());
         account.session = Some(session);
         account.state = AccountState::Online;
         account.last_refresh_at = store::now();
@@ -299,7 +293,7 @@ impl Remote {
         // intentionally does not run ManualAuth: that rotates iLink session keys
         // and can invalidate a launch already in progress.
         let device = if account.device.trim().is_empty() { "default".to_owned() } else { account.device.clone() };
-        let launch_buffer = ual::login_buffer(&device, &credentials)?;
+        let launch_buffer = channel::login_buffer(provider, &credentials, &device)?;
         if let Some(session) = account.session.as_mut() {
             session.launch_buffer = launch_buffer;
         }

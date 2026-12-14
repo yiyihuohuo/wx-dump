@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::error::{Error, Result};
 use crate::oauth::{agent, agent_no_redirects, ClientIdentity, YYB_USER_AGENT};
-use crate::session::UalCredentials;
+use crate::session::Credentials;
 
 /// Base URL of the access service.
 const BASE_URL: &str = "https://yybadaccess.3g.qq.com";
@@ -55,7 +55,7 @@ pub fn exchange_code(
     code: &str,
     state: &str,
     identity: &ClientIdentity,
-) -> Result<UalCredentials> {
+) -> Result<Credentials> {
     let agent = agent_no_redirects(Duration::from_secs(20))?;
     exchange_code_with(code, state, identity, BASE_URL, agent)
 }
@@ -68,10 +68,10 @@ fn exchange_code_with(
     identity: &ClientIdentity,
     base: &str,
     agent: ureq::Agent,
-) -> Result<UalCredentials> {
-    let mut credentials = UalCredentials {
+) -> Result<Credentials> {
+    let mut credentials = Credentials {
         login_type: "WX".to_owned(),
-        ..UalCredentials::default()
+        ..Credentials::default()
     };
     let identity = identity.resolved(state);
     let mut cookies: Vec<(String, String)> = identity.cookies();
@@ -234,7 +234,7 @@ fn redact_query_values(text: &str) -> String {
 }
 
 /// Fetches the profile behind a token set.
-pub fn user_profile(credentials: &UalCredentials) -> Result<UserProfile> {
+pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
     #[derive(Deserialize)]
     struct Answer {
         #[serde(default)]
@@ -278,7 +278,7 @@ pub fn user_profile(credentials: &UalCredentials) -> Result<UserProfile> {
 }
 
 /// Runs the keepalive the reference client uses, updating tokens through cookies or body.
-pub fn check_login(credentials: &mut UalCredentials) -> Result<()> {
+pub fn check_login(credentials: &mut Credentials) -> Result<()> {
     #[derive(Default, Deserialize)]
     struct UserInfo {
         #[serde(default)]
@@ -348,7 +348,7 @@ pub fn check_login(credentials: &mut UalCredentials) -> Result<()> {
 }
 
 /// Mints a fresh access token from the refresh token, updating `credentials` in place.
-pub fn refresh_token(credentials: &mut UalCredentials) -> Result<()> {
+pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
     #[derive(Default, Deserialize)]
     struct UserInfo {
         #[serde(default)]
@@ -427,7 +427,7 @@ pub fn refresh_token(credentials: &mut UalCredentials) -> Result<()> {
 }
 
 /// Mints the one-time buffer the iLink handshake needs.
-pub fn login_buffer(device_key: &str, credentials: &UalCredentials) -> Result<String> {
+pub fn login_buffer(device_key: &str, credentials: &Credentials) -> Result<String> {
     #[derive(Deserialize)]
     struct Answer {
         #[serde(default)]
@@ -521,7 +521,7 @@ fn set_cookie(jar: &mut Vec<(String, String)>, name: String, value: String) {
 }
 
 /// Absorbs the cookies of a response into the credentials.
-fn absorb_cookies(credentials: &mut UalCredentials, response: &ureq::Response) {
+fn absorb_cookies(credentials: &mut Credentials, response: &ureq::Response) {
     for cookie in response.all("set-cookie") {
         let Some((name, value)) = split_cookie(cookie) else {
             continue;
@@ -568,7 +568,7 @@ fn split_cookie(header: &str) -> Option<(String, String)> {
     Some((name.trim().to_owned(), value.trim().to_owned()))
 }
 
-fn record_credential_expiry(credentials: &mut UalCredentials, expires_in: i64, check: bool) {
+fn record_credential_expiry(credentials: &mut Credentials, expires_in: i64, check: bool) {
     let now = crate::store::now();
     credentials.refreshed_at = now;
     if expires_in > 0 {
@@ -598,7 +598,7 @@ where
     })
 }
 
-fn absorb(credentials: &mut UalCredentials, name: &str, value: &str) {
+fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
     match name {
         "accesstoken" => credentials.access_token = value.to_owned(),
         "openid" => credentials.open_id = value.to_owned(),
@@ -667,7 +667,7 @@ mod tests {
         }
     }
 
-    fn exchange_against(base: &str) -> std::result::Result<UalCredentials, Error> {
+    fn exchange_against(base: &str) -> std::result::Result<Credentials, Error> {
         let identity = test_identity();
         let agent = crate::oauth::agent_no_redirects_direct(Duration::from_secs(5)).unwrap();
         exchange_code_with("SECRET-CODE", &identity.guid, &identity, base, agent)
@@ -792,7 +792,7 @@ mod tests {
 
     #[test]
     fn credential_cookies_are_absorbed_by_name() {
-        let mut credentials = UalCredentials::default();
+        let mut credentials = Credentials::default();
         absorb(&mut credentials, "accesstoken", "t");
         absorb(&mut credentials, "openid", "o");
         absorb(&mut credentials, "refreshtoken", "r");

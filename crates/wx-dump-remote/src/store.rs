@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::account::Account;
+use crate::channel::Channel;
 use crate::error::{Error, Result};
 use crate::oauth::LoginSession;
 
@@ -101,20 +102,19 @@ impl Store {
     /// Stable, filesystem-safe key for an account. openid when present, otherwise
     /// a hash of nick+device+updated_at so two nameless accounts still differ.
     fn account_key(account: &Account) -> String {
-        let raw = account
-            .openid
-            .clone()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| {
-                let digest = format!(
-                    "{}|{}|{}",
-                    account.nick_name, account.device, account.updated_at
-                );
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                digest.hash(&mut hasher);
-                format!("anon-{:016x}", hasher.finish())
-            });
+        let identity = account.effective_identity();
+        let raw = if !identity.is_empty() {
+            format!("{}-{}", account.provider.id(), identity)
+        } else {
+            let digest = format!(
+                "{}|{}|{}",
+                account.nick_name, account.device, account.updated_at
+            );
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            digest.hash(&mut hasher);
+            format!("anon-{:016x}", hasher.finish())
+        };
         sanitize_segment(&raw)
     }
 
@@ -227,67 +227,88 @@ impl Store {
             }
         }
         out.sort_by_key(|account| std::cmp::Reverse(account.updated_at));
+        // Old files are keyed by bare openid, new ones by provider+identity;
+        // keep the newest copy of each logical account.
+        let mut seen = std::collections::BTreeSet::new();
+        out.retain(|account| {
+            seen.insert(format!(
+                "{}:{}",
+                account.provider.id(),
+                account.effective_identity()
+            ))
+        });
         Ok(out)
     }
 
     /// Selects a remembered account by openid, mirroring it into `account.json`.
     pub fn select_account(&self, openid: &str) -> Result<bool> {
-        let key = sanitize_segment(openid);
-        let path = self.account_file_path(&key);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(Error::io(format!("reading {}", path.display()), err)),
-        };
-        let account: Account = serde_json::from_str(&text).map_err(|err| Error::Corrupt {
-            path: path.display().to_string(),
-            reason: err.to_string(),
-        })?;
-        self.save(account)?;
-        Ok(true)
+        self.select_account_in(None, openid)
+    }
+
+    /// Selects a remembered account by channel identity. A `None` provider
+    /// matches any channel, which keeps older callers working.
+    pub fn select_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
+        let found = self.accounts()?.into_iter().find(|account| {
+            account.effective_identity() == identity
+                && provider.is_none_or(|wanted| account.provider == wanted)
+        });
+        match found {
+            Some(account) => {
+                self.save(account)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Deletes one remembered account by openid. When it was the current
     /// account, switches to the next newest one (or clears the mirror).
     pub fn delete_account_by_openid(&self, openid: &str) -> Result<bool> {
-        let key = sanitize_segment(openid);
-        let path = self.account_file_path(&key);
-        if !path.is_file() {
-            return Ok(false);
-        }
-        let current_openid = self
-            .account()?
-            .and_then(|a| a.openid)
-            .map(|o| sanitize_segment(&o));
-        let deleting_current = current_openid.as_deref() == Some(key.as_str());
+        self.delete_account_in(None, openid)
+    }
 
-        // Decide the replacement from the other account files BEFORE deleting,
-        // so migrate_single_to_multi (triggered by accounts()) cannot re-add the
-        // account currently mirrored in account.json.
-        let replacement = if deleting_current {
-            let mut others = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(self.accounts_dir()) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p == path || p.extension().and_then(|e| e.to_str()) != Some("json") {
-                        continue;
-                    }
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        if let Ok(account) = serde_json::from_str::<Account>(&text) {
-                            others.push(account);
-                        }
-                    }
+    /// Deletes every stored copy of one (provider, identity).
+    pub fn delete_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
+        let current = self.account()?;
+        let deleting_current = current.as_ref().is_some_and(|account| {
+            account.effective_identity() == identity
+                && provider.is_none_or(|wanted| account.provider == wanted)
+        });
+
+        // Decide the replacement from the remaining files BEFORE deleting, so
+        // the legacy mirror cannot be folded back in by a later read.
+        let mut others = Vec::new();
+        let mut stale = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.accounts_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(account) = serde_json::from_str::<Account>(&text) else {
+                    continue;
+                };
+                if account.effective_identity() == identity
+                    && provider.is_none_or(|wanted| account.provider == wanted)
+                {
+                    stale.push(path);
+                } else {
+                    others.push(account);
                 }
             }
-            others.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-            others.into_iter().next()
-        } else {
-            None
-        };
-
-        let _ = std::fs::remove_file(&path);
+        }
+        if stale.is_empty() {
+            return Ok(false);
+        }
+        for path in &stale {
+            let _ = std::fs::remove_file(path);
+        }
         if deleting_current {
-            match replacement {
+            others.sort_by_key(|account| std::cmp::Reverse(account.updated_at));
+            match others.into_iter().next() {
                 Some(next) => self.save(next)?,
                 None => {
                     let _ = std::fs::remove_file(self.account_path());
@@ -701,5 +722,63 @@ mod tests {
         // No accounts/ records yet: first list must adopt the single account.
         assert_eq!(store.accounts().unwrap().len(), 1);
         assert_eq!(store.accounts().unwrap()[0].nick_name, "Solo");
+    }
+
+    #[test]
+    fn a_legacy_account_without_provider_loads_as_appstore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("remote");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = serde_json::json!({
+            "schema": 2,
+            "account": {
+                "nick_name": "Old",
+                "avatar": "",
+                "state": "online",
+                "openid": "owOLD",
+                "session": {
+                    "uin": 123,
+                    "ilink_app_id": "ilinkapp_060000b7b93f6c",
+                    "app_session_key": "aa",
+                    "device_id": "bb",
+                    "ual": {
+                        "access_token": "token",
+                        "open_id": "owOLD",
+                        "refresh_token": "refresh"
+                    }
+                }
+            }
+        });
+        std::fs::write(root.join("account.json"), legacy.to_string()).unwrap();
+
+        let store = Store::at(root).unwrap();
+        let account = store.account().unwrap().unwrap();
+        assert_eq!(account.provider, Channel::Appstore);
+        assert_eq!(account.effective_identity(), "owOLD");
+        let credentials = account.session.unwrap().credentials.unwrap();
+        assert_eq!(credentials.provider, Channel::Appstore);
+        assert_eq!(credentials.access_token, "token");
+        assert_eq!(credentials.open_id, "owOLD");
+    }
+
+    #[test]
+    fn a_legacy_pending_session_loads_as_appstore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("remote");
+        std::fs::create_dir_all(root.join("pending")).unwrap();
+        let legacy = serde_json::json!({
+            "session_id": "p1",
+            "qr_url": "https://example/qr",
+            "state": "abc",
+            "started_at": 10,
+            "expires_in": 240
+        });
+        std::fs::write(root.join("pending").join("p1.json"), legacy.to_string()).unwrap();
+
+        let pending = Store::at(root).unwrap().pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].product, Channel::Appstore);
+        assert!(pending[0].client_guid.is_empty());
+        assert_eq!(pending[0].state, "abc");
     }
 }

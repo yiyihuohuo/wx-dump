@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::channel::Channel;
+
 /// Whether a stored session can still be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +49,14 @@ impl AccountState {
 /// re-authorised (fresh keys), a different `openid` means the account was replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
+    /// Channel that issued the credentials.
+    #[serde(default)]
+    pub provider: Channel,
+    /// Channel-scoped identity (`appstore:<openid>`, `pcmgr:<account id>`).
+    ///
+    /// Older files only carry `openid`; readers fall back to it.
+    #[serde(default)]
+    pub identity: String,
     /// Display name.
     #[serde(default)]
     pub nick_name: String,
@@ -85,6 +95,8 @@ fn default_device() -> String {
 impl Default for Account {
     fn default() -> Self {
         Self {
+            provider: Channel::default(),
+            identity: String::new(),
             nick_name: String::new(),
             avatar: String::new(),
             state: default_state(),
@@ -98,12 +110,20 @@ impl Default for Account {
 }
 
 impl Account {
-    /// Whether this record and `other` describe the same upstream user.
-    pub fn same_person(&self, other: &Account) -> bool {
-        match (self.openid.as_deref(), other.openid.as_deref()) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
+    /// Identity used to tell two accounts apart; older records fall back to `openid`.
+    pub fn effective_identity(&self) -> &str {
+        if self.identity.is_empty() {
+            self.openid.as_deref().unwrap_or("")
+        } else {
+            &self.identity
         }
+    }
+
+    /// Whether this record and `other` describe the same upstream user on the
+    /// same channel.
+    pub fn same_person(&self, other: &Account) -> bool {
+        let mine = self.effective_identity();
+        !mine.is_empty() && self.provider == other.provider && mine == other.effective_identity()
     }
 }
 

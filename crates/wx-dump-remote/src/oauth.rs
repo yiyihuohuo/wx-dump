@@ -240,6 +240,7 @@ impl LoginStatus {
 }
 
 /// Builds the QR page URL for one login attempt (App Store compatibility).
+#[cfg(test)]
 pub(crate) fn oauth_url(state: &str) -> String {
     channel::qr_url(channel::spec(Channel::Appstore), state)
 }

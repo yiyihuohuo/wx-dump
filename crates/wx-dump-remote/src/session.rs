@@ -9,8 +9,11 @@
 //! decoded only where the protocol needs bytes. The shape deliberately matches what the
 //! legacy shared library stored, so an existing session imports unchanged.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::channel::Channel;
 use crate::error::{Error, Result};
 
 /// Server static ECDH public key every fresh login starts from (uncompressed P-256 point).
@@ -28,9 +31,15 @@ pub const ILINK_CLIENT_VERSION: u32 = 0x2800_1032;
 /// Session type requested at ManualAuth.
 pub const SESSION_TYPE: u32 = 5;
 
-/// Token set the OAuth exchange issues, kept to re-establish a session without scanning.
+/// Token set one channel issues, kept to re-establish a session without scanning.
+///
+/// The common fields cover every channel; channel-specific values live in
+/// `extra` so adding a channel does not change this structure.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct UalCredentials {
+pub struct Credentials {
+    /// Channel that issued these credentials.
+    #[serde(default)]
+    pub provider: Channel,
     /// Bearer token for the access API.
     #[serde(default)]
     pub access_token: String,
@@ -58,6 +67,9 @@ pub struct UalCredentials {
     /// Cookies the access service issued; every signed call sends them back.
     #[serde(default)]
     pub cookies: Vec<(String, String)>,
+    /// Channel-specific fields (for example `pcmgr`'s `account_id`/`loginkey`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 /// The iLink session of one signed-in account.
@@ -101,9 +113,14 @@ pub struct Session {
     /// Unix seconds of the last successful use.
     #[serde(default)]
     pub update_time: i64,
-    /// OAuth tokens, kept so the account can be refreshed without a new scan.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ual: Option<UalCredentials>,
+    /// Channel this session was issued through.
+    #[serde(default)]
+    pub provider: Channel,
+    /// Channel credentials, kept so the account can be refreshed without a new scan.
+    ///
+    /// Older files stored this as `ual`; `alias` keeps them readable.
+    #[serde(default, alias = "ual", skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Credentials>,
     /// Base64 buffer the confirmed scan produced; reusable for one ManualAuth.
     #[serde(default)]
     pub login_buffer: String,
@@ -133,7 +150,8 @@ impl Default for Session {
             svr_static_pub_key: SVR_STATIC_PUB_KEY.to_owned(),
             expire_time: 0,
             update_time: 0,
-            ual: None,
+            provider: Channel::default(),
+            credentials: None,
             login_buffer: String::new(),
             launch_buffer: String::new(),
         }
