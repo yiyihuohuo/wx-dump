@@ -279,83 +279,37 @@ pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
 
 /// Runs the keepalive the reference client uses, updating tokens through cookies or body.
 pub fn check_login(credentials: &mut Credentials) -> Result<()> {
-    #[derive(Default, Deserialize)]
-    struct UserInfo {
-        #[serde(default)]
-        access_token: String,
-        #[serde(default)]
-        refresh_token: String,
-        #[serde(default)]
-        open_id: String,
-        #[serde(default, deserialize_with = "deserialize_flexible_i64")]
-        expires_in: i64,
-    }
-    #[derive(Deserialize)]
-    struct Answer {
-        #[serde(default)]
-        ret: i64,
-        #[serde(default)]
-        code: i64,
-        #[serde(default)]
-        user_info: Option<UserInfo>,
-    }
-
-    let body = serde_json::json!({
-        "userInfo": {
-            "openId": credentials.open_id,
-            "refreshToken": credentials.refresh_token,
-            "accessToken": credentials.access_token,
-            "loginType": credentials.login_type,
-        }
-    });
-    let body = serde_json::to_string(&body)
-        .map_err(|err| Error::Protocol(format!("the keepalive could not be encoded: {err}")))?;
-    // Verified main-login check: pc_yyb with an EMPTY signing key and no Cookie.
-    let (timestamp, nonce, signature) = sign_with_key(&body, "");
-    let response = agent(Duration::from_secs(20))?
-        .post(&format!("{BASE_URL}{PATH_CHECK_LOGIN}"))
-        .set("Content-Type", "application/json")
-        .set("Ual-Access-Businessid", "pc_yyb")
-        .set("Ual-Access-Timestamp", &timestamp)
-        .set("Ual-Access-Nonce", &nonce)
-        .set("Ual-Access-Signature", &signature)
-        .send_string(&body)
-        .map_err(|err| Error::Network(format!("the keepalive request failed: {err}")))?;
-    absorb_cookies(credentials, &response);
-    let answer: Answer = serde_json::from_reader(response.into_reader())
-        .map_err(|err| Error::Protocol(format!("the keepalive answer is malformed: {err}")))?;
-    if answer.ret != 0 || answer.code != 0 {
-        return Err(Error::Upstream(format!(
-            "the keepalive was refused (ret {}, code {})",
-            answer.ret, answer.code
-        )));
-    }
-    let expires_in = answer.user_info.as_ref().map(|info| info.expires_in).unwrap_or(0);
-    if let Some(user_info) = answer.user_info {
-        if !user_info.access_token.is_empty() {
-            credentials.access_token = user_info.access_token;
-        }
-        if !user_info.refresh_token.is_empty() {
-            credentials.refresh_token = user_info.refresh_token;
-        }
-        if !user_info.open_id.is_empty() {
-            credentials.open_id = user_info.open_id;
-        }
-    }
-    // check_login code 0 with expires_in 0 preserves the absolute deadline.
-    record_credential_expiry(credentials, expires_in, true);
-    Ok(())
+    renew(BASE_URL, PATH_CHECK_LOGIN, "pc_yyb", "", credentials, true)
 }
 
 /// Mints a fresh access token from the refresh token, updating `credentials` in place.
 pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
+    renew(BASE_URL, PATH_REFRESH_TOKEN, "pc_yyb", "", credentials, false)
+}
+
+/// Renews or checks one token set against a signed endpoint.
+///
+/// The App Store and GameAssist renewal chains differ only in endpoint, business
+/// id and signing key, so both go through this one implementation.
+///
+/// `preserve_deadline` keeps the absolute deadline when the answer omits a
+/// lifetime (`check_login` semantics); otherwise a stale deadline is replaced by
+/// the ordinary two-hour window.
+pub(crate) fn renew(
+    base: &str,
+    path: &str,
+    business: &str,
+    key: &str,
+    credentials: &mut Credentials,
+    preserve_deadline: bool,
+) -> Result<()> {
     #[derive(Default, Deserialize)]
     struct UserInfo {
         #[serde(default)]
         access_token: String,
-        #[serde(default)]
+        #[serde(default, alias = "accessToken")]
         refresh_token: String,
-        #[serde(default)]
+        #[serde(default, alias = "openId")]
         open_id: String,
         #[serde(default, deserialize_with = "deserialize_flexible_i64")]
         expires_in: i64,
@@ -366,8 +320,10 @@ pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
         ret: i64,
         #[serde(default)]
         code: i64,
-        #[serde(default)]
+        #[serde(default, alias = "userInfo")]
         user_info: Option<UserInfo>,
+        #[serde(default, alias = "userInfoCamel")]
+        user_info_camel: Option<UserInfo>,
     }
 
     let body = serde_json::json!({
@@ -379,39 +335,44 @@ pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
         }
     });
     let body = serde_json::to_string(&body).map_err(|err| {
-        Error::Protocol(format!("the refresh request could not be encoded: {err}"))
+        Error::Protocol(format!("the renewal request could not be encoded: {err}"))
     })?;
-    // Verified main-login refresh: pc_yyb with an EMPTY signing key and no
-    // Cookie/Ual-Access-Openid header. The PCSDK key belongs to login_buffer.
-    let (timestamp, nonce, signature) = sign_with_key(&body, "");
+    let (timestamp, nonce, signature) = sign_with_key(&body, key);
     let response = agent(Duration::from_secs(20))?
-        .post(&format!("{BASE_URL}{PATH_REFRESH_TOKEN}"))
+        .post(&format!("{base}{path}"))
         .set("Content-Type", "application/json")
-        .set("Ual-Access-Businessid", "pc_yyb")
+        .set("Ual-Access-Businessid", business)
         .set("Ual-Access-Timestamp", &timestamp)
         .set("Ual-Access-Nonce", &nonce)
         .set("Ual-Access-Signature", &signature)
         .send_string(&body)
-        .map_err(|err| Error::Network(format!("the refresh request failed: {err}")))?;
+        .map_err(|err| Error::Network(format!("the renewal request failed: {err}")))?;
     // A refused refresh answers with a null user_info; a successful one may still hand
-    // the new token over through cookies.
-    for cookie in response.all("set-cookie") {
-        if let Some((name, value)) = split_cookie(cookie) {
-            if name == "accesstoken" {
-                credentials.access_token = value;
+    // the new token over through cookies. The check-login answer is the one the reference
+    // client reads whole, so it absorbs every credential cookie it sets.
+    if preserve_deadline {
+        absorb_cookies(credentials, &response);
+    } else {
+        for cookie in response.all("set-cookie") {
+            if let Some((name, value)) = split_cookie(cookie) {
+                if name == "accesstoken" {
+                    credentials.access_token = value;
+                }
             }
         }
     }
     let answer: Answer = serde_json::from_reader(response.into_reader())
-        .map_err(|err| Error::Protocol(format!("the refresh answer is malformed: {err}")))?;
+        .map_err(|err| Error::Protocol(format!("the renewal answer is malformed: {err}")))?;
     if answer.ret != 0 || answer.code != 0 {
         return Err(Error::Upstream(format!(
-            "the refresh was refused (ret {}, code {})",
+            "the renewal was refused (ret {}, code {})",
             answer.ret, answer.code
         )));
     }
-    let expires_in = answer.user_info.as_ref().map(|info| info.expires_in).unwrap_or(0);
-    if let Some(user_info) = answer.user_info {
+    // The syzs endpoints answer in camelCase, so either envelope may be the one.
+    let info = answer.user_info.or(answer.user_info_camel);
+    let expires_in = info.as_ref().map(|info| info.expires_in).unwrap_or(0);
+    if let Some(user_info) = info {
         if !user_info.access_token.is_empty() {
             credentials.access_token = user_info.access_token;
         }
@@ -422,7 +383,7 @@ pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
             credentials.open_id = user_info.open_id;
         }
     }
-    record_credential_expiry(credentials, expires_in, false);
+    record_credential_expiry(credentials, expires_in, preserve_deadline);
     Ok(())
 }
 
@@ -504,7 +465,7 @@ pub fn login_buffer(device_key: &str, credentials: &Credentials) -> Result<Strin
 // ---------------------------------------------------------------- internals
 
 /// Renders a cookie jar as the single `Cookie` header the service expects.
-fn cookie_jar(cookies: &[(String, String)]) -> String {
+pub(crate) fn cookie_jar(cookies: &[(String, String)]) -> String {
     cookies
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
@@ -513,7 +474,7 @@ fn cookie_jar(cookies: &[(String, String)]) -> String {
 }
 
 /// Applies one `Set-Cookie` pair to a jar, replacing a known name in place.
-fn set_cookie(jar: &mut Vec<(String, String)>, name: String, value: String) {
+pub(crate) fn set_cookie(jar: &mut Vec<(String, String)>, name: String, value: String) {
     match jar.iter_mut().find(|(known, _)| known == &name) {
         Some(slot) => slot.1 = value,
         None => jar.push((name, value)),
@@ -539,11 +500,11 @@ fn absorb_cookies(credentials: &mut Credentials, response: &ureq::Response) {
 }
 
 /// `md5(body + timestamp + key + nonce)`, the scheme every signed call uses.
-fn sign(body: &str) -> (String, String, String) {
+pub(crate) fn sign(body: &str) -> (String, String, String) {
     sign_with_key(body, ACCESS_KEY)
 }
 
-fn sign_with_key(body: &str, key: &str) -> (String, String, String) {
+pub(crate) fn sign_with_key(body: &str, key: &str) -> (String, String, String) {
     let timestamp = crate::store::now() * 1000;
     let nonce = rand::Rng::gen_range(&mut rand::rngs::OsRng, 0..10_000);
     let digest = {
@@ -562,7 +523,7 @@ fn sign_with_key(body: &str, key: &str) -> (String, String, String) {
 }
 
 /// Pulls `name=value` out of a `Set-Cookie` header, dropping attributes.
-fn split_cookie(header: &str) -> Option<(String, String)> {
+pub(crate) fn split_cookie(header: &str) -> Option<(String, String)> {
     let pair = header.split(';').next()?.trim();
     let (name, value) = pair.split_once('=')?;
     Some((name.trim().to_owned(), value.trim().to_owned()))
@@ -609,8 +570,8 @@ fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
     }
 }
 
-/// Query encoding for the two values the exchange sends.
-fn encode(value: &str) -> String {
+/// Percent-encodes one query value.
+pub(crate) fn encode(value: &str) -> String {
     value
         .bytes()
         .map(|byte| match byte {

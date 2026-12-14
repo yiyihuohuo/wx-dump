@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod gameassist;
+
 use crate::error::{Error, Result};
 use crate::oauth::{self, ClientIdentity, LoginSession};
 use crate::session::Credentials;
@@ -128,7 +130,7 @@ static GAMEASSIST: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: true,
     self_redirect: true,
-    available: false,
+    available: true,
 };
 
 static PCMGR: ChannelSpec = ChannelSpec {
@@ -249,6 +251,7 @@ pub(crate) fn exchange(
 ) -> Result<Credentials> {
     match channel {
         Channel::Appstore => crate::ual::exchange_code(code, &session.state, &session.identity),
+        Channel::GameAssist => gameassist::exchange(code, session),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -266,6 +269,7 @@ pub(crate) fn hydrate(channel: Channel, credentials: &mut Credentials) -> Result
                 Err(_) => Ok(Profile::default()),
             }
         }
+        Channel::GameAssist => gameassist::hydrate(credentials),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -279,6 +283,7 @@ pub(crate) fn login_buffer(
 ) -> Result<String> {
     match channel {
         Channel::Appstore => crate::ual::login_buffer(device, credentials),
+        Channel::GameAssist => gameassist::login_buffer(credentials, device),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -296,6 +301,7 @@ pub(crate) fn refresh(channel: Channel, credentials: &mut Credentials) -> Result
             }
             Ok(())
         }
+        Channel::GameAssist => gameassist::refresh(credentials),
         _ => Err(not_implemented(channel)),
     }
 }
@@ -304,6 +310,7 @@ pub(crate) fn refresh(channel: Channel, credentials: &mut Credentials) -> Result
 pub(crate) fn deadline(channel: Channel, credentials: &Credentials) -> i64 {
     match channel {
         Channel::Appstore => credentials.expires_at,
+        Channel::GameAssist => gameassist::deadline(credentials),
         _ => 0,
     }
 }
@@ -315,6 +322,7 @@ pub(crate) fn identity(channel: Channel, credentials: &Credentials) -> (String, 
             let openid = (!credentials.open_id.is_empty()).then(|| credentials.open_id.clone());
             (format!("appstore:{}", credentials.open_id), openid)
         }
+        Channel::GameAssist => gameassist::identity(credentials),
         _ => (String::new(), None),
     }
 }
