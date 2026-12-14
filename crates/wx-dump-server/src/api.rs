@@ -548,7 +548,8 @@ async fn unpack_request(State(state): State<AppState>, Json(body): Json<UnpackBo
         }));
     }
 
-    match tokio::task::spawn_blocking(move || wx_dump_core::pipeline::unpack_grouped(&request)).await
+    match tokio::task::spawn_blocking(move || wx_dump_core::pipeline::unpack_grouped(&request))
+        .await
     {
         // One program keeps the historical shape: the report itself is the payload.
         Ok(Ok(mut reports)) if reports.len() == 1 => {
@@ -885,12 +886,17 @@ mod remote_impl {
                 .iter()
                 .map(|channel| channel.id())
                 .collect();
-            format!("unknown channel `{value}`; use one of: {}", known.join(", "))
+            format!(
+                "unknown channel `{value}`; use one of: {}",
+                known.join(", ")
+            )
         })
     }
 
     /// Reads the optional `provider` filter, naming the valid values when it is wrong.
-    fn parse_provider(value: Option<&str>) -> std::result::Result<Option<wx_dump_remote::Channel>, String> {
+    fn parse_provider(
+        value: Option<&str>,
+    ) -> std::result::Result<Option<wx_dump_remote::Channel>, String> {
         value.map(parse_channel).transpose()
     }
 

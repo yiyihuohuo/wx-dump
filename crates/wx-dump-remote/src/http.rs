@@ -140,22 +140,3 @@ pub(crate) fn fetch_with_proxy(
         Err(err) => Err(err.into_error()),
     }
 }
-
-pub(crate) fn get_with_referer(url: &str, timeout: Duration, referer: &str) -> Result<Vec<u8>> {
-    let request = agent(timeout)?.get(url).set("Referer", referer);
-    read(request, timeout)
-}
-
-pub(crate) fn read(request: ureq::Request, timeout: Duration) -> Result<Vec<u8>> {
-    let response = request.timeout(timeout).call().map_err(|err| match err {
-        ureq::Error::Status(code, _) => Error::Network(format!("HTTP {code}")),
-        ureq::Error::Transport(transport) => Error::Network(transport.to_string()),
-    })?;
-    let mut bytes = Vec::new();
-    use std::io::Read as _;
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|err| Error::Network(err.to_string()))?;
-    Ok(bytes)
-}

@@ -49,9 +49,12 @@ fn main() {
                 }
             }
         }
-        println!("{}", serde_json::json!({
-            "ok": ok, "failed": failed, "accounts": accounts,
-        }));
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": ok, "failed": failed, "accounts": accounts,
+            })
+        );
         if failed > 0 {
             std::process::exit(3);
         }

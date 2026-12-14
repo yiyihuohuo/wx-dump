@@ -151,7 +151,9 @@ fn start_keepalive_task(state: state::AppState) {
             let remote = match wx_dump_remote::Remote::open() {
                 Ok(remote) => remote,
                 Err(err) => {
-                    state.events.publish("warn", format!("keepalive store error: {err}"));
+                    state
+                        .events
+                        .publish("warn", format!("keepalive store error: {err}"));
                     continue;
                 }
             };
@@ -159,10 +161,19 @@ fn start_keepalive_task(state: state::AppState) {
             let ok = results.iter().filter(|r| r.is_ok()).count();
             let failed = results.len() - ok;
             if failed == 0 {
-                state.events.publish("info", format!("keepalive checked {ok} account(s)"));
+                state
+                    .events
+                    .publish("info", format!("keepalive checked {ok} account(s)"));
             } else {
-                let first_error = results.iter().find_map(|r| r.as_ref().err()).map(ToString::to_string).unwrap_or_default();
-                state.events.publish("warn", format!("keepalive checked {ok}, failed {failed}: {first_error}"));
+                let first_error = results
+                    .iter()
+                    .find_map(|r| r.as_ref().err())
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                state.events.publish(
+                    "warn",
+                    format!("keepalive checked {ok}, failed {failed}: {first_error}"),
+                );
             }
         }
     });

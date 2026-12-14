@@ -45,17 +45,16 @@ pub struct UserProfile {
 
 /// Exchanges the confirmed scan's code for tokens.
 ///
-/// The desktop client authorizes as an installed App Store build, so the
-/// hand-back carries its identity cookies (`yybClient-id`, `guid`, `qimei36`
-/// plus the channel/SDK build fields) and is issued from the client's own user
-/// agent. The service then answers with redirects that set the credential
-/// cookies; every hop is followed and the cookies collected, exactly like the
-/// reference client.
-pub fn exchange_code(
-    code: &str,
-    state: &str,
-    identity: &ClientIdentity,
-) -> Result<Credentials> {
+/// Mirrors the reference `exchangeAppstore`:
+/// * GET `/pc_yyb/pcyyb_oauth?code=…&login_type=WX&state=<guid>` with the desktop
+///   user agent and `Referer: https://open.weixin.qq.com/`;
+/// * the request carries only the `guid` and `qimei36` cookies;
+/// * every redirect hop is followed and its `Set-Cookie` collected, exactly like a
+///   cookie jar; `openid` and `accesstoken` are required, `expires_in` defaults to
+///   7200 seconds and `logintype` to `WX`;
+/// * the device identity is persisted on the credentials (`device_guid`,
+///   `device_qimei36`) so later re-authorisations can reuse it.
+pub fn exchange_code(code: &str, state: &str, identity: &ClientIdentity) -> Result<Credentials> {
     let agent = agent_no_redirects(Duration::from_secs(20))?;
     exchange_code_with(code, state, identity, BASE_URL, agent)
 }
@@ -77,7 +76,7 @@ fn exchange_code_with(
     let mut cookies: Vec<(String, String)> = identity.cookies();
     let mut redirected = false;
     let mut url = format!(
-        "{base}{PATH_OAUTH}?login_type=WX&code={}&state={}",
+        "{base}{PATH_OAUTH}?code={}&login_type=WX&state={}",
         encode(code),
         encode(state)
     );
@@ -87,16 +86,7 @@ fn exchange_code_with(
         let mut request = agent
             .get(&url)
             .set("User-Agent", YYB_USER_AGENT)
-            .set(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            )
-            .set("Accept-Language", "en-US,en;q=0.9")
-            .set("Referer", "https://open.weixin.qq.com/")
-            .set("Upgrade-Insecure-Requests", "1")
-            .set("Sec-Fetch-Site", "same-site")
-            .set("Sec-Fetch-Mode", "navigate")
-            .set("Sec-Fetch-Dest", "iframe");
+            .set("Referer", "https://open.weixin.qq.com/");
         if !jar.is_empty() {
             request = request.set("Cookie", &jar);
         }
@@ -134,17 +124,28 @@ fn exchange_code_with(
         };
     }
 
-    if credentials.access_token.is_empty() {
-        // One final sweep: some hops set the cookies on the same response twice.
-        for (name, value) in &cookies {
-            absorb(&mut credentials, name, value);
-        }
+    // The jar is authoritative: some hops set the same cookie twice or on a redirect.
+    for (name, value) in &cookies {
+        absorb(&mut credentials, name, value);
     }
-    if credentials.access_token.is_empty() {
+    if credentials.open_id.is_empty() || credentials.access_token.is_empty() {
         return Err(Error::Upstream(
-            "the token exchange returned no access token".to_owned(),
+            "the OAuth callback did not set the required cookies".to_owned(),
         ));
     }
+    let expires_in = cookies
+        .iter()
+        .find(|(name, _)| name == "expires_in")
+        .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(7200);
+    credentials.expires_in = expires_in;
+    credentials.expires_at = crate::store::now() + expires_in;
+    if credentials.login_type.is_empty() {
+        credentials.login_type = "WX".to_owned();
+    }
+    credentials.device_guid = identity.guid.clone();
+    credentials.device_qimei36 = identity.qimei36.clone();
     credentials.cookies = cookies;
     Ok(credentials)
 }
@@ -249,10 +250,11 @@ pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
         open_id: String,
     }
 
-    let (timestamp, nonce, signature) = sign("");
+    let (timestamp, nonce, signature) = sign_with_key("", "");
+    let request_id = rand::Rng::gen_range(&mut rand::rngs::OsRng, 1000..10_000).to_string();
     let body = agent(Duration::from_secs(20))?
         .get(&format!("{BASE_URL}{PATH_USER_INFO}"))
-        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
         .set("Ual-Access-Businessid", "pc_yyb")
         .set("Ual-Access-Timestamp", &timestamp)
         .set("Ual-Access-Nonce", &nonce)
@@ -260,6 +262,8 @@ pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
         .set("Ual-Access-Login-Type", "2")
         .set("Ual-Access-Access-Token", &credentials.access_token)
         .set("Ual-Access-Openid", &credentials.open_id)
+        .set("Ual-Access-Guid", "web")
+        .set("Ual-Access-Requestid", &request_id)
         .call()
         .map_err(|err| Error::Network(format!("the profile request failed: {err}")))?;
     let answer: Answer = serde_json::from_reader(body.into_reader())
@@ -284,7 +288,14 @@ pub fn check_login(credentials: &mut Credentials) -> Result<()> {
 
 /// Mints a fresh access token from the refresh token, updating `credentials` in place.
 pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
-    renew(BASE_URL, PATH_REFRESH_TOKEN, "pc_yyb", "", credentials, false)
+    renew(
+        BASE_URL,
+        PATH_REFRESH_TOKEN,
+        "pc_yyb",
+        "",
+        credentials,
+        false,
+    )
 }
 
 /// Renews or checks one token set against a signed endpoint.
@@ -340,6 +351,7 @@ pub(crate) fn renew(
     let (timestamp, nonce, signature) = sign_with_key(&body, key);
     let response = agent(Duration::from_secs(20))?
         .post(&format!("{base}{path}"))
+        .set("Accept", "application/json")
         .set("Content-Type", "application/json")
         .set("Ual-Access-Businessid", business)
         .set("Ual-Access-Timestamp", &timestamp)
@@ -388,26 +400,35 @@ pub(crate) fn renew(
 }
 
 /// Mints the one-time buffer the iLink handshake needs.
-pub fn login_buffer(device_key: &str, credentials: &Credentials) -> Result<String> {
+///
+/// Mirrors the reference `FetchLoginBuffer`: `unionid` / `user_id` carry the account's
+/// `openid`, `user_type` is 0 for the App Store business, and the `Cookie` header is
+/// built from the three credential fields.
+pub fn login_buffer(_device_key: &str, credentials: &Credentials) -> Result<String> {
+    let agent = agent(Duration::from_secs(20))?;
+    login_buffer_with(BASE_URL, credentials, agent)
+}
+
+fn login_buffer_with(base: &str, credentials: &Credentials, agent: ureq::Agent) -> Result<String> {
     #[derive(Deserialize)]
     struct Answer {
         #[serde(default)]
         ret: i64,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_flexible_i64")]
         code: i64,
         #[serde(default)]
         msg: String,
-        #[serde(default)]
+        #[serde(default, alias = "extInfo")]
         ext_info: Option<ExtInfo>,
     }
     #[derive(Default, Deserialize)]
     struct ExtInfo {
-        #[serde(default)]
+        #[serde(default, alias = "listS")]
         list_s: ListS,
     }
     #[derive(Default, Deserialize)]
     struct ListS {
-        #[serde(default)]
+        #[serde(default, alias = "loginBuffer")]
         login_buffer: Field,
     }
     #[derive(Default, Deserialize)]
@@ -419,12 +440,12 @@ pub fn login_buffer(device_key: &str, credentials: &Credentials) -> Result<Strin
     let payload = serde_json::json!({
         "extInfo": {
             "listS": {
-                "unionid": {"value": [null]},
-                "user_id": {"value": [device_key]},
+                "unionid": {"value": [credentials.open_id]},
+                "user_id": {"value": [credentials.open_id]},
                 "access_token": {"value": [credentials.access_token]},
             },
             "listI": {
-                "user_type": {"value": [1]},
+                "user_type": {"value": [0]},
             },
         }
     });
@@ -432,18 +453,21 @@ pub fn login_buffer(device_key: &str, credentials: &Credentials) -> Result<Strin
         Error::Protocol(format!("the buffer request could not be encoded: {err}"))
     })?;
     let (timestamp, nonce, signature) = sign(&body);
-    let cookies = cookie_jar(&credentials.cookies);
-    let mut request = agent(Duration::from_secs(20))?
-        .post(&format!("{BASE_URL}{PATH_LOGIN_BUFFER}"))
+    let response = agent
+        .post(&format!("{base}{PATH_LOGIN_BUFFER}"))
+        .set("Accept", "application/json")
         .set("Content-Type", "application/json")
         .set("Ual-Access-Businessid", "pc_yyb_auth")
         .set("Ual-Access-Timestamp", &timestamp)
         .set("Ual-Access-Nonce", &nonce)
-        .set("Ual-Access-Signature", &signature);
-    if !cookies.is_empty() {
-        request = request.set("Cookie", &cookies);
-    }
-    let response = request
+        .set("Ual-Access-Signature", &signature)
+        .set(
+            "Cookie",
+            &format!(
+                "openid={}; accesstoken={}; refreshtoken={}",
+                credentials.open_id, credentials.access_token, credentials.refresh_token
+            ),
+        )
         .send_string(&body)
         .map_err(|err| Error::Network(format!("the buffer request failed: {err}")))?;
     let answer: Answer = serde_json::from_reader(response.into_reader())
@@ -599,7 +623,9 @@ mod tests {
     }
 
     /// Serves one scripted response per connection and records the raw requests.
-    fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    fn serve(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -607,12 +633,39 @@ mod tests {
         let handle = std::thread::spawn(move || {
             for response in responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0u8; 8192];
-                let read = stream.read(&mut buffer).unwrap_or(0);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(head_end) = raw
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map(|index| index + 4)
+                    {
+                        let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                (name.trim() == "content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + length {
+                            break;
+                        }
+                    }
+                }
                 recorder
                     .lock()
                     .unwrap()
-                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                    .push(String::from_utf8_lossy(&raw).into_owned());
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
             }
@@ -623,7 +676,6 @@ mod tests {
     fn test_identity() -> ClientIdentity {
         ClientIdentity {
             guid: "a".repeat(32),
-            yyb_client_id: "11111111-2222-4333-8444-555555555555".to_owned(),
             qimei36: "b".repeat(36),
         }
     }
@@ -691,15 +743,33 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("cookie:"))
             .expect("the hand-back must carry a cookie header");
+        assert_eq!(
+            cookie.trim(),
+            format!(
+                "cookie: guid={}; qimei36={}",
+                identity.guid.to_lowercase(),
+                identity.qimei36.to_lowercase()
+            )
+        );
+        let expected_line = format!(
+            "get /pc_yyb/pcyyb_oauth?code=code&login_type=wx&state={} http/1.1",
+            identity.guid.to_lowercase()
+        );
+        assert!(request.starts_with(&expected_line), "{request}");
         assert!(
-            cookie.contains(&format!("guid={}", identity.guid.to_lowercase())),
-            "{cookie}"
+            request.contains("user-agent: mozilla/5.0")
+                && request.contains("yybappclient/5.10.7600.6722"),
+            "{request}"
         );
         assert!(
-            cookie.contains(&format!("qimei36={}", identity.qimei36.to_lowercase())),
-            "{cookie}"
+            request.contains("referer: https://open.weixin.qq.com/"),
+            "{request}"
         );
         assert_eq!(credentials.access_token, "TOKEN");
+        assert_eq!(credentials.open_id, "OW");
+        assert_eq!(credentials.expires_in, 7200);
+        assert_eq!(credentials.device_guid, identity.guid);
+        assert_eq!(credentials.device_qimei36, identity.qimei36);
     }
 
     #[test]
@@ -793,6 +863,46 @@ mod tests {
     }
 
     #[test]
+    fn the_login_buffer_request_uses_openid_and_user_type_zero() {
+        let response = respond(
+            "200 OK",
+            r#"{"code":0,"ext_info":{"list_s":{"login_buffer":{"value":["BUF"]}}}}"#,
+        );
+        let (base, seen, handle) = serve(vec![response]);
+        let credentials = Credentials {
+            open_id: "OW-1".to_owned(),
+            access_token: "AT-1".to_owned(),
+            refresh_token: "RT-1".to_owned(),
+            ..Credentials::default()
+        };
+        let agent = crate::http::agent_with(Duration::from_secs(5), 0, None).unwrap();
+        let buffer = login_buffer_with(&base, &credentials, agent).expect("a buffer");
+        handle.join().unwrap();
+        assert_eq!(buffer, "BUF");
+
+        let request = seen.lock().unwrap()[0].clone();
+        let lower = request.to_lowercase();
+        assert!(
+            lower.starts_with("post /pc_yyb_auth/pcyyb_get_wx_login_buffer_auth "),
+            "{request}"
+        );
+        assert!(lower.contains("accept: application/json"), "{request}");
+        assert!(
+            lower.contains("ual-access-businessid: pc_yyb_auth"),
+            "{request}"
+        );
+        assert!(
+            lower.contains("cookie: openid=ow-1; accesstoken=at-1; refreshtoken=rt-1"),
+            "{request}"
+        );
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert_eq!(
+            body,
+            r#"{"extInfo":{"listS":{"unionid":{"value":["OW-1"]},"user_id":{"value":["OW-1"]},"access_token":{"value":["AT-1"]}},"listI":{"user_type":{"value":[0]}}}}"#
+        );
+    }
+
+    #[test]
     fn query_values_are_percent_encoded() {
         assert_eq!(encode("a+b c"), "a%2Bb%20c");
         assert_eq!(encode("plain-1_2.3~4"), "plain-1_2.3~4");
@@ -802,18 +912,20 @@ mod tests {
     fn the_exchange_jar_keeps_the_identity_and_replaces_credentials() {
         let identity = ClientIdentity {
             guid: "a".repeat(32),
-            yyb_client_id: "11111111-2222-4333-8444-555555555555".to_owned(),
             qimei36: "b".repeat(36),
         };
         let mut jar = identity.cookies();
-        assert!(cookie_jar(&jar).contains(&format!("guid={}", "a".repeat(32))));
-        assert!(cookie_jar(&jar).contains("channel=2100100012"));
+        assert_eq!(
+            cookie_jar(&jar),
+            format!("guid={}; qimei36={}", "a".repeat(32), "b".repeat(36))
+        );
 
         set_cookie(&mut jar, "openid".to_owned(), "ow-first".to_owned());
         set_cookie(&mut jar, "openid".to_owned(), "ow-second".to_owned());
         let header = cookie_jar(&jar);
         assert!(header.contains("openid=ow-second"), "{header}");
         assert_eq!(header.matches("openid=").count(), 1, "{header}");
-        assert!(header.contains("yybClient-id=11111111-2222-4333-8444-555555555555"));
+        assert!(!header.contains("yybClient-id"), "{header}");
+        assert!(!header.contains("channel="), "{header}");
     }
 }

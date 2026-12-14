@@ -1315,7 +1315,9 @@ impl<'a> Wxa<'a> {
         }
         let code = response.code.unwrap_or_default();
         if code.is_empty() {
-            return Err(Error::Protocol("js-login returned an empty code".to_owned()));
+            return Err(Error::Protocol(
+                "js-login returned an empty code".to_owned(),
+            ));
         }
         Ok(code)
     }
@@ -1434,13 +1436,16 @@ impl<'a> Wxa<'a> {
             ));
         }
         let server_id = self.session.hex(&self.session.server_id)?;
+        let device_id = self.session.hex(&self.session.device_id)?;
         let sealed = envelope::seal_body(&session_key, &plain)?;
-        let packet = envelope::wrap_packet(
+        let packet = envelope::wrap_packet_with_bytes(
             &sealed,
             self.session.uin,
-            &self.session.ilink_app_id,
+            &device_id,
             &server_id,
             envelope::ENCRYPT_TYPE_SESSION_AES,
+            0,
+            1,
         );
 
         pace();
@@ -1490,15 +1495,18 @@ impl<'a> Wxa<'a> {
             .hex(&self.session.app_session_key)
             .map_err(|err| Error::SessionExpired(err.to_string()))?;
         let server_id = self.session.hex(&self.session.server_id)?;
+        let device_id = self.session.hex(&self.session.device_id)?;
 
         let plain = inner.to_vec();
         let sealed = envelope::seal_body(&session_key, &plain)?;
-        let packet = envelope::wrap_packet(
+        let packet = envelope::wrap_packet_with_bytes(
             &sealed,
             self.session.uin,
-            &self.session.ilink_app_id,
+            &device_id,
             &server_id,
             envelope::ENCRYPT_TYPE_SESSION_AES,
+            0,
+            1,
         );
 
         pace();
@@ -1676,12 +1684,14 @@ impl<'a> Wxa<'a> {
         // In this transport the app header stays off the wire: the WPKG header carries
         // its fields, and the payload after it is the sealed body alone.
         let _ = &header;
-        let packet = envelope::wrap_packet(
+        let packet = envelope::wrap_packet_with_bytes(
             &sealed,
             self.session.uin,
-            &self.session.ilink_app_id,
+            &device_id,
             &server_id,
             envelope::ENCRYPT_TYPE_SESSION_AES,
+            0,
+            1,
         );
 
         pace();

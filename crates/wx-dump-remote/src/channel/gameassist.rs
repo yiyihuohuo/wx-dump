@@ -224,7 +224,9 @@ fn fetch_login_buffer(base: &str, credentials: &Credentials) -> Result<String> {
         }
     });
     let body = serde_json::to_string(&payload).map_err(|err| {
-        Error::Protocol(format!("the GameAssist buffer request could not be encoded: {err}"))
+        Error::Protocol(format!(
+            "the GameAssist buffer request could not be encoded: {err}"
+        ))
     })?;
     let (timestamp, nonce, signature) = ual::sign(&body);
     let cookies = format!(
@@ -242,9 +244,7 @@ fn fetch_login_buffer(base: &str, credentials: &Credentials) -> Result<String> {
         .send_string(&body)
         .map_err(|err| Error::Network(format!("the GameAssist buffer request failed: {err}")))?;
     let answer: Answer = serde_json::from_reader(response.into_reader()).map_err(|err| {
-        Error::Protocol(format!(
-            "the GameAssist buffer answer is malformed: {err}"
-        ))
+        Error::Protocol(format!("the GameAssist buffer answer is malformed: {err}"))
     })?;
     if answer.ret != 0 || answer.code != 0 {
         let scope = if credentials.scope.is_empty() {
@@ -261,9 +261,7 @@ fn fetch_login_buffer(base: &str, credentials: &Credentials) -> Result<String> {
         .ext_info
         .and_then(|ext| ext.list_s.login_buffer.value.into_iter().next())
         .filter(|buffer| !buffer.is_empty())
-        .ok_or_else(|| {
-            Error::Upstream("the GameAssist buffer answer carried no buffer".to_owned())
-        })
+        .ok_or_else(|| Error::Upstream("the GameAssist buffer answer carried no buffer".to_owned()))
 }
 
 /// Renews the tokens; `-109` and similar wrappers fall through to check-login,
@@ -380,9 +378,7 @@ fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
     match name.as_str() {
         "openid" if credentials.open_id.is_empty() => credentials.open_id = value,
         "accesstoken" if credentials.access_token.is_empty() => credentials.access_token = value,
-        "refreshtoken" if credentials.refresh_token.is_empty() => {
-            credentials.refresh_token = value
-        }
+        "refreshtoken" if credentials.refresh_token.is_empty() => credentials.refresh_token = value,
         "logintype" if credentials.login_type.is_empty() => credentials.login_type = value,
         "scope" if credentials.scope.is_empty() => credentials.scope = value,
         "expires_in" if credentials.expires_at == 0 => {
@@ -399,8 +395,7 @@ fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
 
 /// Reads credential literals a callback page writes with `document.cookie`.
 fn absorb_html(credentials: &mut Credentials, body: &str) {
-    let Ok(pattern) = regex::Regex::new(r#"(?i)document\.cookie\s*=\s*"((?:[^"\\]|\\.)*)""#)
-    else {
+    let Ok(pattern) = regex::Regex::new(r#"(?i)document\.cookie\s*=\s*"((?:[^"\\]|\\.)*)""#) else {
         return;
     };
     for capture in pattern.captures_iter(body) {
@@ -518,7 +513,8 @@ mod tests {
     #[test]
     fn the_envelope_yields_the_token_set_and_profile() {
         let body = r#"{"code":0,"userInfo":{"openId":"ow1","accessToken":"at1","refreshToken":"rt1","loginType":"WX","scope":"snsapi_login,snsapi_runtime_pcsdk","expiresIn":7200,"username":"玩家"}}"#;
-        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let credentials = exchange_at(&base, "CODE", "49.5774", agent()).unwrap();
         handle.join().unwrap();
 
@@ -531,7 +527,10 @@ mod tests {
         assert_eq!(credentials.extra.get("nickname").unwrap(), "玩家");
 
         let request = text(&seen, 0);
-        assert!(request.starts_with("GET /syzslogin/syzs_oauth?"), "{request}");
+        assert!(
+            request.starts_with("GET /syzslogin/syzs_oauth?"),
+            "{request}"
+        );
         assert!(request.contains("login_type=wx"), "{request}");
         assert!(request.contains("state=49.5774"), "{request}");
         assert!(request.contains("syzs_prefix="), "{request}");
@@ -624,8 +623,10 @@ mod tests {
 
     #[test]
     fn the_buffer_request_carries_the_auth_business_and_openid() {
-        let body = r#"{"ret":0,"code":0,"extInfo":{"listS":{"login_buffer":{"value":["QlVGRkVS"]}}}}"#;
-        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
+        let body =
+            r#"{"ret":0,"code":0,"extInfo":{"listS":{"login_buffer":{"value":["QlVGRkVS"]}}}}"#;
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let credentials = Credentials {
             provider: Channel::GameAssist,
             open_id: "ow3".to_owned(),
@@ -642,13 +643,17 @@ mod tests {
             request.starts_with("POST /pc_yyb_auth/pcyyb_get_wx_login_buffer_auth"),
             "{request}"
         );
-        assert!(request.contains("Ual-Access-Businessid: pc_yyb_auth"), "{request}");
+        assert!(
+            request.contains("Ual-Access-Businessid: pc_yyb_auth"),
+            "{request}"
+        );
         assert!(
             request.contains("Cookie: openid=ow3; accesstoken=at3; refreshtoken=rt3"),
             "{request}"
         );
         // The reference client sends the openid as unionid and user_id, user_type 0.
-        let payload: serde_json::Value = serde_json::from_slice(&crate::channel::testing::body(&seen, 0)).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&crate::channel::testing::body(&seen, 0)).unwrap();
         assert_eq!(payload["extInfo"]["listS"]["user_id"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listS"]["unionid"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listI"]["user_type"]["value"][0], 0);

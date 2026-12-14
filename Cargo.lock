@@ -3485,12 +3485,15 @@ dependencies = [
  "rand",
  "regex",
  "rsa",
+ "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tempfile",
  "tracing",
  "ureq",
+ "webpki-roots 0.26.11",
  "zstd",
 ]
 

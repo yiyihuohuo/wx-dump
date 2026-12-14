@@ -17,7 +17,7 @@ use crate::channel::{self, Channel};
 use crate::error::{Error, Result};
 use crate::store::now;
 
-pub(crate) use crate::http::{agent, agent_no_redirects, get, get_with_referer, get_with_user_agent};
+pub(crate) use crate::http::{agent, agent_no_redirects, get, get_with_user_agent};
 #[cfg(test)]
 pub(crate) use crate::http::{
     agent_no_redirects_direct, agent_no_redirects_with_proxy, fetch_with_proxy, USER_AGENT,
@@ -30,19 +30,13 @@ const QR_LONG_POLL_URL: &str = "https://long.open.weixin.qq.com/connect/l/qrconn
 /// Base of the rendered QR bitmaps.
 const QR_IMAGE_BASE: &str = "https://open.weixin.qq.com/connect/qrcode/";
 
-/// User agent the desktop App Store client presents when it hands a scan back.
+/// User agent the desktop App Store client presents when it opens the QR page and
+/// hands the scan back.
 ///
 /// The access service identifies the caller by this string together with the
-/// `yybClient-id`/`guid`/`qimei36` cookies, so the exchange must look like the
-/// desktop client rather than a plain browser.
-pub(crate) const YYB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0 CefView/1.0 (Windows; en-us) YYBAppClient/5.10.8200.6949 Safari/537.36";
-
-/// Channel the desktop client reports alongside the hand-back.
-const YYB_CHANNEL: &str = "2100100012";
-/// Mini-program SDK version the desktop client reports.
-const WX_SDK_VERSION: &str = "5.10.8200.431";
-/// Desktop client build the SDK version belongs to.
-const ANDROWS_VERSION: &str = "5.10.8200.6949";
+/// `guid` / `qimei36` cookies, so both calls must look like the desktop client rather
+/// than a plain browser.
+pub(crate) const YYB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0 CefView/1.0 (Windows; en-us) YYBAppClient/5.10.7600.6722 Safari/537.36";
 
 /// How long a QR code stays valid, in seconds.
 pub const QR_LIFETIME: u32 = 240;
@@ -50,15 +44,13 @@ pub const QR_LIFETIME: u32 = 240;
 /// Identity cookies the desktop client carries during a QR authorization.
 ///
 /// `guid` is also the OAuth `state`: the hand-back is refused unless both are
-/// the same 32-character hex value, so they are generated together.
+/// the same 32-character hex value, so they are generated together. New devices
+/// register their `guid` through the subscribe WebSocket before the QR is issued.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientIdentity {
     /// 32-character hex id, reused as the OAuth `state`.
     #[serde(default)]
     pub guid: String,
-    /// Stable per-install client id (`yybClient-id`), a random UUID.
-    #[serde(default)]
-    pub yyb_client_id: String,
     /// Device fingerprint (`qimei36`), 36 hex characters.
     #[serde(default)]
     pub qimei36: String,
@@ -68,8 +60,7 @@ impl ClientIdentity {
     /// Draws a fresh identity for one login attempt.
     pub fn generate() -> Self {
         Self {
-            guid: random_hex(16),
-            yyb_client_id: random_uuid(),
+            guid: new_guid(),
             qimei36: random_hex(18),
         }
     }
@@ -79,7 +70,6 @@ impl ClientIdentity {
     pub(crate) fn for_guid(guid: String) -> Self {
         Self {
             guid,
-            yyb_client_id: random_uuid(),
             qimei36: random_hex(18),
         }
     }
@@ -96,11 +86,6 @@ impl ClientIdentity {
             } else {
                 self.guid.clone()
             },
-            yyb_client_id: if self.yyb_client_id.is_empty() {
-                fallback.yyb_client_id
-            } else {
-                self.yyb_client_id.clone()
-            },
             qimei36: if self.qimei36.is_empty() {
                 fallback.qimei36
             } else {
@@ -109,29 +94,11 @@ impl ClientIdentity {
         }
     }
 
-    /// The cookie list the desktop client sends, in its own order.
-    ///
-    /// The empty credential slots are what the client sends before the scan is
-    /// confirmed; the exchange replaces them through `Set-Cookie`.
+    /// The cookie list the desktop client sends with the hand-back.
     pub(crate) fn cookies(&self) -> Vec<(String, String)> {
         [
-            ("yybClient-id", self.yyb_client_id.as_str()),
             ("guid", self.guid.as_str()),
             ("qimei36", self.qimei36.as_str()),
-            ("pkgname", ""),
-            ("from_channel", ""),
-            ("appid", channel::spec(Channel::Appstore).appid),
-            ("login_from", "platform_login"),
-            ("login_method", "fast_login"),
-            ("channel", YYB_CHANNEL),
-            ("wx_sdk_version", WX_SDK_VERSION),
-            ("androws_version", ANDROWS_VERSION),
-            ("logintype", ""),
-            ("openid", ""),
-            ("refreshtoken", ""),
-            ("nickname", ""),
-            ("head_img_url", ""),
-            ("scope", ""),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -147,22 +114,14 @@ pub(crate) fn random_hex(bytes: usize) -> String {
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A random version-4 UUID in the canonical 8-4-4-4-12 form.
-pub(crate) fn random_uuid() -> String {
+/// A fresh App Store device guid: a version-4 UUID as 32 lowercase hex characters.
+pub(crate) fn new_guid() -> String {
     use rand::RngCore as _;
     let mut raw = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut raw);
     raw[6] = (raw[6] & 0x0f) | 0x40;
     raw[8] = (raw[8] & 0x3f) | 0x80;
-    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    raw.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A login waiting for the user to scan.
@@ -247,8 +206,31 @@ pub(crate) fn oauth_url(state: &str) -> String {
 
 /// Starts a login on one channel.
 pub fn begin_with(channel: Channel, login_id: Option<&str>) -> Result<LoginSession> {
+    begin_with_device(channel, login_id, None)
+}
+
+/// Starts a login on one channel, optionally reusing an account's bound App Store
+/// device identity (updating an existing account).
+///
+/// For the App Store the device guid is resolved and registered through the subscribe
+/// WebSocket *before* the QR page is fetched, exactly like the desktop reference.
+pub fn begin_with_device(
+    channel: Channel,
+    login_id: Option<&str>,
+    bound: Option<&ClientIdentity>,
+) -> Result<LoginSession> {
     let spec = channel::spec(channel);
-    let (state, client_guid, identity) = channel::new_state(spec);
+    let (state, client_guid, identity) =
+        if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
+            let mut identity = crate::appstore_device::resolve_device(bound, true)?;
+            if identity.qimei36.is_empty() {
+                identity.qimei36 = crate::appstore_device::fresh_qimei36();
+            }
+            let guid = identity.guid.clone();
+            (guid.clone(), guid, identity)
+        } else {
+            channel::new_state(spec)
+        };
     let url = channel::qr_url(spec, &state);
 
     let body = get_with_user_agent(&url, Duration::from_secs(20), channel::qr_user_agent(spec))?;
@@ -291,20 +273,26 @@ pub fn image(qr_url: &str) -> Result<Vec<u8>> {
 /// Polls the scan state once. The endpoint may block for up to ~25 seconds.
 pub fn poll(session: &LoginSession) -> Result<LoginStatus> {
     let url = format!(
-        "{QR_LONG_POLL_URL}?uuid={}&_={}",
-        session.session_id,
-        now_millis()
+        "{QR_LONG_POLL_URL}?_={}&uuid={}",
+        now_millis(),
+        session.session_id
     );
-    let body = get_with_referer(&url, Duration::from_secs(35), QR_CONNECT_URL)?;
+    let body = get_with_user_agent(&url, Duration::from_secs(35), "Mozilla/5.0")?;
     let text = String::from_utf8_lossy(&body);
     let parsed = parse_poll(&text)?;
     match parsed.code {
         408 => Ok(LoginStatus::Waiting),
         404 => Ok(LoginStatus::Scanned),
-        405 => Ok(LoginStatus::Authorized {
-            code: parsed.auth_code.unwrap_or_default(),
-            login_id: session.login_id.clone(),
-        }),
+        405 if parsed
+            .auth_code
+            .as_deref()
+            .is_some_and(|code| !code.is_empty()) =>
+        {
+            Ok(LoginStatus::Authorized {
+                code: parsed.auth_code.unwrap_or_default(),
+                login_id: session.login_id.clone(),
+            })
+        }
         402 => Ok(LoginStatus::Expired),
         403 => Ok(LoginStatus::Cancelled),
         other => Err(Error::Protocol(format!("unknown scan state {other}"))),
@@ -321,13 +309,18 @@ struct PollAnswer {
 
 fn parse_poll(text: &str) -> Result<PollAnswer> {
     // `window.wx_errcode=408;window.wx_code='';`
-    let re = regex::Regex::new(r"window\.wx_errcode=(\d+);\s*window\.wx_code='([^']*)'")
+    let err_re = regex::Regex::new(r"wx_errcode\s*=\s*(\d+)")
         .map_err(|err| Error::Protocol(err.to_string()))?;
-    if let Some(captures) = re.captures(text) {
+    let code_re = regex::Regex::new(r"wx_code\s*=\s*'([^']*)'")
+        .map_err(|err| Error::Protocol(err.to_string()))?;
+    if let Some(captures) = err_re.captures(text) {
         let code = captures[1]
             .parse::<i32>()
             .map_err(|err| Error::Protocol(err.to_string()))?;
-        let auth = captures.get(2).map(|m| m.as_str().to_owned());
+        let auth = code_re
+            .captures(text)
+            .and_then(|captures| captures.get(1))
+            .map(|matched| matched.as_str().to_owned());
         return Ok(PollAnswer {
             code,
             auth_code: auth.filter(|value| !value.is_empty()),
@@ -357,7 +350,8 @@ fn parse_poll(text: &str) -> Result<PollAnswer> {
 
 /// Pulls the login uuid out of the QR page.
 fn parse_uuid(html: &str) -> Option<String> {
-    const PATTERNS: [&str; 5] = [
+    const PATTERNS: [&str; 6] = [
+        r#"/connect/qrcode/([^"'>\s]+)"#,
         r#"window\.uuid\s*=\s*["']([a-zA-Z0-9_-]+)["']"#,
         r#"uuid\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']"#,
         r#"/connect/qrcode/([a-zA-Z0-9_-]+)"#,
@@ -438,17 +432,10 @@ mod tests {
     fn oauth_url_carries_the_expected_parameters() {
         let state = "950524f9acd66c05eb7e1743dd748ade";
         let url = oauth_url(state);
-        assert!(url.starts_with("https://open.weixin.qq.com/connect/qrconnect?"), "{url}");
-        assert!(url.contains("appid=wxd44977328b36e647"), "{url}");
-        assert!(url.contains("response_type=code"), "{url}");
-        assert!(url.contains("fast_login=1"), "{url}");
-        assert!(url.contains("self_redirect=true"), "{url}");
-        assert!(url.contains(&format!("state={state}")), "{url}");
-        assert!(url.contains("scope=snsapi_login,snsapi_runtime_pcsdk"), "{url}");
-        // The redirect URI keeps its own query string; the sign-in page parses it back verbatim.
-        assert!(
-            url.contains(
-                "redirect_uri=https://yybadaccess.3g.qq.com/pc_yyb/pcyyb_oauth?login_type=WX"
+        assert_eq!(
+            url,
+            format!(
+                "https://open.weixin.qq.com/connect/qrconnect?appid=wxd44977328b36e647&fast_login=1&redirect_uri=https%3A%2F%2Fyybadaccess.3g.qq.com%2Fpc_yyb%2Fpcyyb_oauth%3Flogin_type%3DWX&response_type=code&scope=snsapi_login%2Csnsapi_runtime_pcsdk&self_redirect=true&state={state}"
             ),
             "{url}"
         );
@@ -474,9 +461,8 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buffer = [0u8; 4096];
             let _ = stream.read(&mut buffer);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            );
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         });
 
         let bytes = fetch_with_proxy(
@@ -535,39 +521,22 @@ mod tests {
         let identity = ClientIdentity::generate();
         assert_eq!(identity.guid.len(), 32, "{}", identity.guid);
         assert!(identity.guid.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(identity.guid.as_bytes()[12], b'4');
+        assert!(matches!(
+            identity.guid.as_bytes()[16],
+            b'8' | b'9' | b'a' | b'b'
+        ));
         assert_eq!(identity.qimei36.len(), 36, "{}", identity.qimei36);
         assert!(identity.qimei36.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(identity.yyb_client_id.len(), 36, "{}", identity.yyb_client_id);
-        assert_eq!(identity.yyb_client_id.matches('-').count(), 4);
 
         let cookies = identity.cookies();
-        for expected in [
-            "yybClient-id",
-            "guid",
-            "qimei36",
-            "appid",
-            "login_from",
-            "login_method",
-            "channel",
-            "wx_sdk_version",
-            "androws_version",
-        ] {
-            assert!(
-                cookies.iter().any(|(name, _)| name == expected),
-                "missing cookie {expected}"
-            );
-        }
-        let guid = cookies
-            .iter()
-            .find(|(name, _)| name == "guid")
-            .map(|(_, value)| value.as_str());
-        assert_eq!(guid, Some(identity.guid.as_str()));
-        assert!(cookies
-            .iter()
-            .any(|(name, value)| name == "channel" && value == "2100100012"));
-        assert!(cookies
-            .iter()
-            .any(|(name, value)| name == "appid" && value == channel::spec(Channel::Appstore).appid));
+        assert_eq!(
+            cookies,
+            vec![
+                ("guid".to_owned(), identity.guid.clone()),
+                ("qimei36".to_owned(), identity.qimei36.clone()),
+            ]
+        );
     }
 
     #[test]
@@ -575,7 +544,6 @@ mod tests {
         let first = ClientIdentity::generate();
         let second = ClientIdentity::generate();
         assert_ne!(first.guid, second.guid);
-        assert_ne!(first.yyb_client_id, second.yyb_client_id);
         assert_ne!(first.qimei36, second.qimei36);
     }
 
@@ -583,7 +551,6 @@ mod tests {
     fn a_legacy_session_reuses_its_state_as_the_guid() {
         let identity = ClientIdentity::default().resolved("3f27abf71bd9a2e81b2e0c65bacc065f");
         assert_eq!(identity.guid, "3f27abf71bd9a2e81b2e0c65bacc065f");
-        assert_eq!(identity.yyb_client_id.len(), 36);
         assert_eq!(identity.qimei36.len(), 36);
 
         let kept = ClientIdentity::generate().resolved("ignored");

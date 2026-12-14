@@ -24,6 +24,7 @@ native-tls = { workspace = true, optional = true }
 p256 = { workspace = true }
 aes-gcm = { workspace = true }
 sha2 = { workspace = true }
+sha1 = { workspace = true }
 hmac = { workspace = true }
 flate2 = { workspace = true }
 rand = { workspace = true }
@@ -32,13 +33,15 @@ prost = "0.14.3"
 md-5 = "0.10.6"
 rsa = { version = "0.9", default-features = false, features = ["std"] }
 zstd = "0.14.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 [features]
 default = ["native-tls-backend"]
 # Android cross-compilation: rustls only, because openssl-sys does not cross-compile
 android = ["rustls-backend"]
 native-tls-backend = ["ureq/native-tls", "dep:native-tls"]
-rustls-backend = ["ureq/tls"]
+rustls-backend = ["ureq/tls", "dep:rustls", "dep:webpki-roots"]
 
 [build-dependencies]
 prost-build = "0.14.3"

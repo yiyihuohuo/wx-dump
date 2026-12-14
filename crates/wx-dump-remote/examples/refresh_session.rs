@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use wx_dump_remote::{AccountState, Remote};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::args().nth(1).map(PathBuf::from).ok_or("store path required")?;
+    let root = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .ok_or("store path required")?;
     let remote = Remote::open_at(root)?;
     let mut account = remote.account()?.ok_or("account missing")?;
     let session = account.session.as_ref().ok_or("session missing")?;

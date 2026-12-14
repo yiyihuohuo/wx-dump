@@ -31,18 +31,22 @@ desktop client identity for the whole attempt:
 
 | Field | Value |
 |---|---|
-| `state` / `guid` | one random 32-character hex id, used as both |
-| `yybClient-id` | random UUID |
-| `qimei36` | 18 random bytes, hex |
+| `state` / `guid` | one fresh UUID-v4-style 32-character hex id, used as both; registered before the QR is issued |
+| `qimei36` | 18 random bytes, hex (bound value reused when updating an account) |
 | `appid` | `wxd44977328b36e647` |
-| `login_from` / `login_method` | `platform_login` / `fast_login` |
-| `channel` | `2100100012` |
-| `wx_sdk_version` / `androws_version` | `5.10.8200.431` / `5.10.8200.6949` |
+| `redirect_uri` | `https://yybadaccess.3g.qq.com/pc_yyb/pcyyb_oauth?login_type=WX` (sent percent-encoded) |
+| `fast_login` / `self_redirect` | `1` / `true` |
 
-The hand-back uses the `YYBAppClient` user agent and sends the desktop client's
-`Referer`/`Sec-Fetch-*` headers. Credentials arrive as `Set-Cookie` during the redirect
-chain and replace the empty slots of that jar in place, so the cookie list later signed
-calls send is the one the desktop client would have.
+A new device `guid` is announced to the access gateway before the QR page is fetched:
+one masked WebSocket text frame `{"guid":"<guid>","type":2}` on
+`wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe` (retried once, 300 ms apart, with the
+login's proxy settings). The hand-back is a GET to
+`/pc_yyb/pcyyb_oauth?code=…&login_type=WX&state=<guid>` with the desktop `YYBAppClient`
+user agent, `Referer: https://open.weixin.qq.com/` and only the `guid` / `qimei36`
+cookies. Credentials arrive as `Set-Cookie` during the redirect chain and are collected
+across every hop; `openid` and `accesstoken` are required, `expires_in` defaults to 7200
+seconds. The device identity is persisted on the account credentials as `device_guid`
+and `device_qimei36` so a later re-authorisation can reuse it.
 
 ## Where state lives
 

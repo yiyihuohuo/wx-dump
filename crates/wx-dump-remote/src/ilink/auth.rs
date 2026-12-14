@@ -69,8 +69,7 @@ pub fn manual_auth(login_buffer: &str, device_key: &str) -> Result<AuthOutcome> 
 
     // Auth packets carry the buffer's device id, not the app id: the reference client
     // stamps WPKG field 24 from the buffer and the service rejects anything else.
-    let packet =
-        envelope::wrap_packet_with_bytes(&sealed, 0, &buffer.device, &[], 17, 3453, 1);
+    let packet = envelope::wrap_packet_with_bytes(&sealed, 0, &buffer.device, &[], 17, 3453, 1);
 
     let mut channel = MmtlsChannel::connect(crate::session::DEFAULT_HOST)?;
     let response = channel.post(PATH_MANUAL_AUTH, &packet)?;
@@ -364,11 +363,16 @@ mod tests {
         );
         // field 3 nests the ticket; sending the raw buffer here is rejected upstream.
         assert!(
-            request.windows(7).any(|w| w == [0x1a, 0x08, 0x0a, 0x06, b't', b'i', b'c']),
+            request
+                .windows(7)
+                .any(|w| w == [0x1a, 0x08, 0x0a, 0x06, b't', b'i', b'c']),
             "ticket must be nested in field 3"
         );
         // field 4 = 4, field 7 = 0, field 8 = 6.
-        assert!(request.ends_with(&[0x20, 0x04, 0x38, 0x00, 0x40, 0x06]), "{request:?}");
+        assert!(
+            request.ends_with(&[0x20, 0x04, 0x38, 0x00, 0x40, 0x06]),
+            "{request:?}"
+        );
     }
 
     #[test]

@@ -20,7 +20,10 @@ fn version_and_help_are_stable() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("wx-dump 1.0.0"));
+        .stdout(predicate::str::contains(format!(
+            "wx-dump {}",
+            env!("CARGO_PKG_VERSION")
+        )));
     cli()
         .arg("--help")
         .assert()
@@ -35,7 +38,7 @@ fn doctor_reports_the_running_version() {
     assert!(output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], true);
-    assert_eq!(value["data"]["version"], "1.0.0");
+    assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -107,7 +110,10 @@ fn mcp_initialize_and_tools_list_are_well_formed() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "1.0.0");
+    assert_eq!(
+        lines[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(
         lines[1]["result"]["tools"].as_array().map(Vec::len),
         Some(9)

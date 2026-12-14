@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod account;
+pub(crate) mod appstore_device;
 pub mod challenge;
 pub mod channel;
 pub mod error;
@@ -140,9 +141,8 @@ fn definitive_credential_failure(err: &Error) -> bool {
     {
         return true;
     }
-    let refresh_token = text.contains("refresh token")
-        || text.contains("refresh_token")
-        || text.contains("刷新");
+    let refresh_token =
+        text.contains("refresh token") || text.contains("refresh_token") || text.contains("刷新");
     let invalid = ["invalid", "expired", "expire", "无效", "过期", "失效"]
         .iter()
         .any(|word| text.contains(word));
@@ -297,12 +297,14 @@ impl Remote {
     }
 
     pub fn keepalive_current_with(&self, ahead_secs: i64) -> Result<Account> {
-        let current = self.store.account()?
-            .ok_or_else(|| Error::InvalidArgument("no signed-in account to keep alive".to_owned()))?;
+        let current = self.store.account()?.ok_or_else(|| {
+            Error::InvalidArgument("no signed-in account to keep alive".to_owned())
+        })?;
         let account_lock = keepalive_lock(&keepalive_key(&current));
         let _guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
-        let mut account = self.store.account()?
-            .ok_or_else(|| Error::InvalidArgument("no signed-in account to keep alive".to_owned()))?;
+        let mut account = self.store.account()?.ok_or_else(|| {
+            Error::InvalidArgument("no signed-in account to keep alive".to_owned())
+        })?;
         // A manual check ignores the background retry backoff: the user asked now.
         self.keepalive_account(&mut account, ahead_secs)?;
         Ok(account)
@@ -379,10 +381,13 @@ impl Remote {
 
     fn keepalive_account(&self, account: &mut Account, ahead_secs: i64) -> Result<()> {
         let now = store::now();
-        let session = account.session.clone()
+        let session = account
+            .session
+            .clone()
             .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
-        let mut credentials = session.credentials.clone()
-            .ok_or_else(|| Error::InvalidArgument("account has no channel credentials".to_owned()))?;
+        let mut credentials = session.credentials.clone().ok_or_else(|| {
+            Error::InvalidArgument("account has no channel credentials".to_owned())
+        })?;
 
         // A confirmed revocation is not retried: only a new scan can replace it,
         // and retrying would just repeat the refused request upstream.
@@ -419,7 +424,9 @@ impl Remote {
 
         // Save the rotated credentials BEFORE doing any further network work.
         // A later buffer failure must never lose the new access token.
-        let mut session = account.session.take()
+        let mut session = account
+            .session
+            .take()
             .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
         session.credentials = Some(credentials.clone());
         account.session = Some(session);
@@ -431,7 +438,11 @@ impl Remote {
         // Keepalive only renews credentials and the unconsumed WMPF ticket. It
         // intentionally does not run ManualAuth: that rotates iLink session keys
         // and can invalidate a launch already in progress.
-        let device = if account.device.trim().is_empty() { "default".to_owned() } else { account.device.clone() };
+        let device = if account.device.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            account.device.clone()
+        };
         let launch_buffer = channel::login_buffer(provider, &credentials, &device)?;
         if let Some(session) = account.session.as_mut() {
             session.launch_buffer = launch_buffer;

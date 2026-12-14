@@ -31,8 +31,7 @@ const PROXY_URL: &str = "https://pbprxpc.qq.com/";
 /// Service the browser calls for WeChat sign-in.
 const SERVANT: &str = "trpc.mtt.wx_auth.wx_auth";
 /// Buffer endpoint captured from the browser's file-tool extension.
-const BUFFER_URL: &str =
-    "https://kde.qq.com/trpc.ad.wx_oauth_svr.WxOauthHttpSvr/GetWxLoginBuffer";
+const BUFFER_URL: &str = "https://kde.qq.com/trpc.ad.wx_oauth_svr.WxOauthHttpSvr/GetWxLoginBuffer";
 /// Longest accepted token lifetime, in seconds.
 const MAX_LIFETIME: i64 = 366 * 86_400;
 
@@ -55,10 +54,7 @@ fn exchange_at(base: &str, code: &str) -> Result<Credentials> {
     put_bytes(&mut body, 3, code.as_bytes());
     put_bytes(&mut body, 4, HOST_APP_ID.as_bytes());
     let reply = auth_call(base, "WXAuth", &body)?;
-    if reply.open_id.is_empty()
-        || reply.access_token.is_empty()
-        || reply.refresh_token.is_empty()
-    {
+    if reply.open_id.is_empty() || reply.access_token.is_empty() || reply.refresh_token.is_empty() {
         return Err(Error::Upstream(
             "the QQ Browser sign-in returned an incomplete token set".to_owned(),
         ));
@@ -145,9 +141,8 @@ fn fetch_buffer(base: &str, credentials: &Credentials) -> Result<String> {
             "the QQ Browser buffer answer carried no buffer".to_owned(),
         ));
     }
-    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &buffer).map_err(
-        |_| Error::Protocol("the QQ Browser ticket is not base64".to_owned()),
-    )?;
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &buffer)
+        .map_err(|_| Error::Protocol("the QQ Browser ticket is not base64".to_owned()))?;
     let ticket = ticket_fields(&buffer)?;
     let owned = |field: u32| ticket.get(&field).map(String::as_str).unwrap_or_default();
     if owned(1).is_empty() || owned(2).is_empty() || owned(3) != HOST_APP_ID {
@@ -240,7 +235,9 @@ fn auth_call(base: &str, method: &str, body: &[u8]) -> Result<AuthReply> {
             .into_reader()
             .take(1_000_001)
             .read_to_end(&mut bytes)
-            .map_err(|err| Error::Protocol(format!("the QQ Browser answer is unreadable: {err}")))?;
+            .map_err(|err| {
+                Error::Protocol(format!("the QQ Browser answer is unreadable: {err}"))
+            })?;
         bytes
     };
     if raw.len() < 5 || raw.len() > 1_000_000 {
@@ -288,7 +285,9 @@ fn auth_call(base: &str, method: &str, body: &[u8]) -> Result<AuthReply> {
         refresh_token: message.text(3),
         access_token: message.text(4),
         expires_in: message.int(5).unwrap_or(0).min(i64::MAX as u64) as i64,
-        union_id: message.blob(7).map(|value| String::from_utf8_lossy(value).into_owned()),
+        union_id: message
+            .blob(7)
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
     })
 }
 
@@ -570,7 +569,10 @@ mod tests {
         let sent: serde_json::Value = serde_json::from_slice(&body(&seen, 0)).unwrap();
         assert_eq!(sent["access_token"], "at");
         assert_eq!(sent["appid"], HOST_APP_ID);
-        assert!(sent.get("user_id").is_none(), "standalone sign-in sends no device id");
+        assert!(
+            sent.get("user_id").is_none(),
+            "standalone sign-in sends no device id"
+        );
     }
 
     #[test]
@@ -589,12 +591,16 @@ mod tests {
             answer(
                 "200 OK",
                 "application/json",
-                serde_json::json!({ "login_buffer": first }).to_string().as_bytes(),
+                serde_json::json!({ "login_buffer": first })
+                    .to_string()
+                    .as_bytes(),
             ),
             answer(
                 "200 OK",
                 "application/json",
-                serde_json::json!({ "login_buffer": second }).to_string().as_bytes(),
+                serde_json::json!({ "login_buffer": second })
+                    .to_string()
+                    .as_bytes(),
             ),
         ]);
         let credentials = Credentials {

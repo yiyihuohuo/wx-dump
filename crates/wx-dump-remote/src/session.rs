@@ -64,6 +64,12 @@ pub struct Credentials {
     /// Unix time of the last successful credential refresh/check.
     #[serde(default)]
     pub refreshed_at: i64,
+    /// App Store device guid bound to this account's authorization (32 lowercase hex).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_guid: String,
+    /// App Store device qimei36 bound to this account's authorization (36 lowercase hex).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_qimei36: String,
     /// Cookies the access service issued; every signed call sends them back.
     #[serde(default)]
     pub cookies: Vec<(String, String)>,

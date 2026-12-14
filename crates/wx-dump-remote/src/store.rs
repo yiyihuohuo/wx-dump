@@ -116,7 +116,6 @@ impl Store {
         self.root.join("accounts")
     }
 
-
     /// Stable, filesystem-safe key for an account. openid when present, otherwise
     /// a hash of nick+device+updated_at so two nameless accounts still differ.
     fn account_key(account: &Account) -> String {
@@ -198,12 +197,11 @@ impl Store {
         let key = Self::account_key(&account);
         let per_account = self.account_file_path(&key);
         if per_account.is_file() {
-            let account_bytes = serde_json::to_vec_pretty(&account).map_err(|err| {
-                Error::Corrupt {
+            let account_bytes =
+                serde_json::to_vec_pretty(&account).map_err(|err| Error::Corrupt {
                     path: per_account.display().to_string(),
                     reason: err.to_string(),
-                }
-            })?;
+                })?;
             write_atomic(&per_account, &account_bytes)?;
         }
         Ok(())
@@ -235,7 +233,9 @@ impl Store {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
             match serde_json::from_str::<Account>(&text) {
                 Ok(account) => out.push(account),
                 Err(_) => {
@@ -270,9 +270,10 @@ impl Store {
     /// openid, or the part after the channel prefix when a provider is given:
     /// every caller generation so far has used one of those.
     pub fn select_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
-        let found = self.accounts()?.into_iter().find(|account| {
-            account_matches(account, provider, identity)
-        });
+        let found = self
+            .accounts()?
+            .into_iter()
+            .find(|account| account_matches(account, provider, identity));
         match found {
             Some(account) => {
                 self.save(account)?;
@@ -493,7 +494,11 @@ fn sanitize_segment(raw: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() { "account".to_owned() } else { out }
+    if out.is_empty() {
+        "account".to_owned()
+    } else {
+        out
+    }
 }
 
 /// Unix seconds, or zero when the clock is before the epoch.
@@ -539,7 +544,9 @@ mod tests {
         // A provider filter plus the bare part still addresses the same row.
         assert!(store.select_account_in(Some(Channel::Pcmgr), "42").unwrap());
         // But the filter must not cross channels.
-        assert!(!store.select_account_in(Some(Channel::Appstore), "pcmgr:42").unwrap());
+        assert!(!store
+            .select_account_in(Some(Channel::Appstore), "pcmgr:42")
+            .unwrap());
 
         assert!(store.delete_account_in(None, "pcmgr:42").unwrap());
         assert!(store.accounts().unwrap().is_empty());
@@ -719,7 +726,9 @@ mod tests {
         let root = dir.path().join("remote");
         let store = Store::at(root.clone()).unwrap();
 
-        store.save_account(identified("Alice", "owAAA", 100)).unwrap();
+        store
+            .save_account(identified("Alice", "owAAA", 100))
+            .unwrap();
         store.save_account(identified("Bob", "owBBB", 200)).unwrap();
 
         let all = store.accounts().unwrap();
@@ -738,8 +747,12 @@ mod tests {
     fn relogin_same_openid_updates_instead_of_duplicating() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("remote")).unwrap();
-        store.save_account(identified("Alice", "owAAA", 100)).unwrap();
-        store.save_account(identified("Alice2", "owAAA", 200)).unwrap();
+        store
+            .save_account(identified("Alice", "owAAA", 100))
+            .unwrap();
+        store
+            .save_account(identified("Alice2", "owAAA", 200))
+            .unwrap();
         let all = store.accounts().unwrap();
         assert_eq!(all.len(), 1, "same openid must not create a second record");
         assert_eq!(all[0].nick_name, "Alice2");
@@ -749,7 +762,9 @@ mod tests {
     fn deleting_one_account_switches_current_to_next() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("remote")).unwrap();
-        store.save_account(identified("Alice", "owAAA", 100)).unwrap();
+        store
+            .save_account(identified("Alice", "owAAA", 100))
+            .unwrap();
         store.save_account(identified("Bob", "owBBB", 200)).unwrap();
 
         assert!(store.delete_account_by_openid("owBBB").unwrap());

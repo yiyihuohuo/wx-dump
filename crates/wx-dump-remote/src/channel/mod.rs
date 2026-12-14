@@ -87,7 +87,7 @@ pub(crate) enum StateRule {
 pub(crate) enum IdentityMode {
     /// No identity cookies.
     None,
-    /// `guid` / `yybClient-id` / `qimei36`, with `guid == state`.
+    /// `guid` / `qimei36`, with `guid == state`.
     AppstoreCookies,
 }
 
@@ -104,9 +104,8 @@ pub(crate) struct ChannelSpec {
     pub self_redirect: bool,
     /// Whether the QR parameters must be escaped as single values.
     ///
-    /// The App Store page tolerates a raw `?login_type=…` inside its redirect (and its
-    /// original URL is kept byte for byte); the other channels register a callback whose
-    /// query must survive as part of the redirect value.
+    /// The redirect URI carries its own query string (`?login_type=WX`); every
+    /// channel, including the App Store, sends it as one percent-encoded value.
     pub strict_encoding: bool,
     /// Whether the exchange/buffer side of the channel exists yet.
     pub available: bool,
@@ -129,7 +128,7 @@ static APPSTORE: ChannelSpec = ChannelSpec {
     identity: IdentityMode::AppstoreCookies,
     fast_login: true,
     self_redirect: true,
-    strict_encoding: false,
+    strict_encoding: true,
     available: true,
 };
 
@@ -140,7 +139,8 @@ static GAMEASSIST: ChannelSpec = ChannelSpec {
     // The callback query is part of the registered redirect: without it WeChat
     // grants only `snsapi_login` and the hand-back afterwards has no runtime
     // scope, which the login-buffer gateway refuses.
-    redirect: "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth?login_type=wx&domain=1&syzs_prefix=",
+    redirect:
+        "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth?login_type=wx&domain=1&syzs_prefix=",
     scope: "snsapi_login,snsapi_runtime_pcsdk",
     state: StateRule::Numeric,
     identity: IdentityMode::None,
@@ -198,7 +198,7 @@ pub(crate) fn new_state(spec: &ChannelSpec) -> (String, String, ClientIdentity) 
             ClientIdentity::default(),
         ),
         StateRule::Random32GuidEqState => {
-            let guid = oauth::random_hex(16);
+            let guid = oauth::new_guid();
             let identity = ClientIdentity::for_guid(guid.clone());
             (guid.clone(), guid, identity)
         }
@@ -220,6 +220,9 @@ pub(crate) fn new_state(spec: &ChannelSpec) -> (String, String, ClientIdentity) 
 }
 
 /// Builds the QR page URL for one attempt.
+///
+/// Parameters are sorted by name and their values percent-encoded, matching Go's
+/// `url.Values.Encode()` used by the reference client.
 pub(crate) fn qr_url(spec: &ChannelSpec, state: &str) -> String {
     let encode = |value: &str| {
         if spec.strict_encoding {
@@ -228,22 +231,26 @@ pub(crate) fn qr_url(spec: &ChannelSpec, state: &str) -> String {
             oauth::percent_encode(value)
         }
     };
-    let mut url = format!(
-        "{}?appid={}&redirect_uri={}&response_type=code&scope={}",
-        oauth::QR_CONNECT_URL,
-        spec.appid,
-        encode(spec.redirect),
-        encode(spec.scope),
-    );
-    if spec.self_redirect {
-        url.push_str("&self_redirect=true");
-    }
-    url.push_str("&state=");
-    url.push_str(state);
+    let mut params: Vec<(&str, String)> = vec![
+        ("appid", spec.appid.to_owned()),
+        ("redirect_uri", encode(spec.redirect)),
+        ("response_type", "code".to_owned()),
+        ("scope", encode(spec.scope)),
+        ("state", state.to_owned()),
+    ];
     if spec.fast_login {
-        url.push_str("&fast_login=1");
+        params.push(("fast_login", "1".to_owned()));
     }
-    url
+    if spec.self_redirect {
+        params.push(("self_redirect", "true".to_owned()));
+    }
+    params.sort_by(|left, right| left.0.cmp(right.0));
+    let query = params
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{query}", oauth::QR_CONNECT_URL)
 }
 
 /// User agent the QR page is fetched with. The App Store page must look like the
@@ -297,11 +304,7 @@ pub(crate) fn hydrate(channel: Channel, credentials: &mut Credentials) -> Result
 
 /// Fetches one login buffer. Every channel must support being called twice:
 /// the first ticket is consumed by ManualAuth, the second is kept for WMPF.
-pub(crate) fn login_buffer(
-    channel: Channel,
-    credentials: &Credentials,
-    device: &str,
-) -> Result<String> {
+pub fn login_buffer(channel: Channel, credentials: &Credentials, device: &str) -> Result<String> {
     match channel {
         Channel::Appstore => crate::ual::login_buffer(device, credentials),
         Channel::GameAssist => gameassist::login_buffer(credentials, device),
@@ -311,7 +314,7 @@ pub(crate) fn login_buffer(
 }
 
 /// Renews credentials without a new scan.
-pub(crate) fn refresh(channel: Channel, credentials: &mut Credentials) -> Result<()> {
+pub fn refresh(channel: Channel, credentials: &mut Credentials) -> Result<()> {
     match channel {
         Channel::Appstore => {
             if let Err(refresh_err) = crate::ual::refresh_token(credentials) {
@@ -390,6 +393,12 @@ mod tests {
     fn the_state_rules_match_the_upstream_expectations() {
         let (state, guid, identity) = new_state(spec(Channel::Appstore));
         assert_eq!(state.len(), 32);
+        assert_eq!(
+            state.as_bytes()[12],
+            b'4',
+            "uuid-v4 version nibble: {state}"
+        );
+        assert!(matches!(state.as_bytes()[16], b'8' | b'9' | b'a' | b'b'));
         assert_eq!(state, guid);
         assert_eq!(identity.guid, state);
 
@@ -411,12 +420,28 @@ mod tests {
     fn the_appstore_url_keeps_its_original_shape() {
         let state = "950524f9acd66c05eb7e1743dd748ade";
         let url = qr_url(spec(Channel::Appstore), state);
-        assert!(url.starts_with("https://open.weixin.qq.com/connect/qrconnect?"), "{url}");
+        assert!(
+            url.starts_with("https://open.weixin.qq.com/connect/qrconnect?"),
+            "{url}"
+        );
         assert!(url.contains("appid=wxd44977328b36e647"), "{url}");
         assert!(url.contains("self_redirect=true"), "{url}");
         assert!(url.contains(&format!("state={state}")), "{url}");
         assert!(url.contains("fast_login=1"), "{url}");
-        assert_eq!(qr_user_agent(spec(Channel::Appstore)), oauth::YYB_USER_AGENT);
+        assert!(
+            url.contains(
+                "redirect_uri=https%3A%2F%2Fyybadaccess.3g.qq.com%2Fpc_yyb%2Fpcyyb_oauth%3Flogin_type%3DWX"
+            ),
+            "{url}"
+        );
+        assert!(
+            url.contains("scope=snsapi_login%2Csnsapi_runtime_pcsdk"),
+            "{url}"
+        );
+        assert_eq!(
+            qr_user_agent(spec(Channel::Appstore)),
+            oauth::YYB_USER_AGENT
+        );
         assert_eq!(qr_user_agent(spec(Channel::Pcmgr)), crate::http::USER_AGENT);
     }
     #[test]
@@ -430,7 +455,10 @@ mod tests {
             ),
             "{url}"
         );
-        assert!(url.contains("scope=snsapi_login%2Csnsapi_runtime_pcsdk"), "{url}");
+        assert!(
+            url.contains("scope=snsapi_login%2Csnsapi_runtime_pcsdk"),
+            "{url}"
+        );
         assert!(url.contains("fast_login=1"), "{url}");
     }
 
@@ -444,7 +472,10 @@ mod tests {
             ..crate::session::Credentials::default()
         };
         assert_eq!(identity(Channel::Appstore, &credentials).0, "appstore:ow");
-        assert_eq!(identity(Channel::GameAssist, &credentials).0, "gameassist:ow");
+        assert_eq!(
+            identity(Channel::GameAssist, &credentials).0,
+            "gameassist:ow"
+        );
         assert_eq!(identity(Channel::Qbbrowser, &credentials).0, "qbbrowser:ow");
 
         credentials
@@ -481,7 +512,9 @@ mod tests {
         // PC Manager ignores the lead time and waits for its own schedule.
         let mut pcmgr = crate::session::Credentials::default();
         pcmgr.extra.insert("renewed_at".to_owned(), now.to_string());
-        pcmgr.extra.insert("renew_interval".to_owned(), (30 * 86_400).to_string());
+        pcmgr
+            .extra
+            .insert("renew_interval".to_owned(), (30 * 86_400).to_string());
         assert!(!due(Channel::Pcmgr, &pcmgr, now + 15 * 86_400 - 240, 240));
         assert!(due(Channel::Pcmgr, &pcmgr, now + 15 * 86_400, 240));
     }
@@ -510,7 +543,10 @@ mod tests {
 
     #[test]
     fn channel_names_persist_using_the_public_ids() {
-        assert_eq!(serde_json::to_string(&Channel::GameAssist).unwrap(), "\"gameassist\"");
+        assert_eq!(
+            serde_json::to_string(&Channel::GameAssist).unwrap(),
+            "\"gameassist\""
+        );
         assert_eq!(
             serde_json::from_str::<Channel>("\"game_assist\"").unwrap(),
             Channel::GameAssist

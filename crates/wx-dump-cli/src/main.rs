@@ -505,10 +505,7 @@ fn main() -> ProcExit {
             if let Some(dir) = workspace {
                 argv.push(format!("--workspace={}", dir.display()));
             }
-            return run_mode(
-                Mode { server: true },
-                argv,
-            );
+            return run_mode(Mode { server: true }, argv);
         }
         Command::Completions { .. } => unreachable!("handled before dispatch"),
         Command::Scan(args) => commands::cmd_scan(args, &cli),

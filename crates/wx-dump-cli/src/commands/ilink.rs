@@ -116,7 +116,10 @@ pub struct LoginArgs {
 fn parse_channel(value: &str) -> Result<Channel, String> {
     Channel::from_id(value.trim()).ok_or_else(|| {
         let known: Vec<&str> = Channel::all().iter().map(|channel| channel.id()).collect();
-        format!("unknown channel `{value}`; use one of: {}", known.join(", "))
+        format!(
+            "unknown channel `{value}`; use one of: {}",
+            known.join(", ")
+        )
     })
 }
 

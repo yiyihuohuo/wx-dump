@@ -145,9 +145,7 @@ fn exchange_at(url: &str, code: &str, guid: &str) -> Result<Credentials> {
         .as_ref()
         .and_then(json_i64)
         .filter(|id| *id > 0)
-        .ok_or_else(|| {
-            Error::Protocol("the PC Manager answer carries no account id".to_owned())
-        })?;
+        .ok_or_else(|| Error::Protocol("the PC Manager answer carries no account id".to_owned()))?;
     let mut interval = response
         .renewal_time
         .as_ref()
@@ -180,9 +178,15 @@ fn exchange_at(url: &str, code: &str, guid: &str) -> Result<Credentials> {
             credentials.extra.insert(key.to_owned(), value);
         }
     }
-    credentials.extra.insert("account_id".to_owned(), account_id.to_string());
-    credentials.extra.insert("loginkey".to_owned(), response.loginkey);
-    credentials.extra.insert("client_guid".to_owned(), guid.to_owned());
+    credentials
+        .extra
+        .insert("account_id".to_owned(), account_id.to_string());
+    credentials
+        .extra
+        .insert("loginkey".to_owned(), response.loginkey);
+    credentials
+        .extra
+        .insert("client_guid".to_owned(), guid.to_owned());
     credentials
         .extra
         .insert("renewed_at".to_owned(), now.to_string());
@@ -338,7 +342,11 @@ fn account_id(credentials: &Credentials) -> i64 {
 }
 
 fn login_key(credentials: &Credentials) -> String {
-    credentials.extra.get("loginkey").cloned().unwrap_or_default()
+    credentials
+        .extra
+        .get("loginkey")
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn guid_text(credentials: &Credentials) -> String {
@@ -523,7 +531,9 @@ fn post(url: &str, packet: &[u8]) -> Result<Vec<u8>> {
             .into_reader()
             .take(2_000_001)
             .read_to_end(&mut bytes)
-            .map_err(|err| Error::Protocol(format!("the PC Manager answer is unreadable: {err}")))?;
+            .map_err(|err| {
+                Error::Protocol(format!("the PC Manager answer is unreadable: {err}"))
+            })?;
         bytes
     };
     if raw.len() > 2_000_000 {
@@ -666,7 +676,10 @@ fn parse_kv(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
                 "the PC Manager bootstrap value is truncated".to_owned(),
             ));
         }
-        if values.insert(name, take(raw, &mut at, length)?.to_vec()).is_some() {
+        if values
+            .insert(name, take(raw, &mut at, length)?.to_vec())
+            .is_some()
+        {
             return Err(Error::Protocol(
                 "the PC Manager bootstrap repeats a key".to_owned(),
             ));
@@ -886,7 +899,8 @@ mod tests {
             }}
         })
         .to_string();
-        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let guid = "0123456789abcdef0123456789abcdef";
         let credentials = exchange_at(&base, "CODE", guid).unwrap();
         handle.join().unwrap();
@@ -918,12 +932,7 @@ mod tests {
         })
         .to_string();
         let (base, _, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
-        let error = exchange_at(
-            &base,
-            "CODE",
-            "0123456789abcdef0123456789abcdef",
-        )
-        .unwrap_err();
+        let error = exchange_at(&base, "CODE", "0123456789abcdef0123456789abcdef").unwrap_err();
         handle.join().unwrap();
         assert!(error.to_string().contains("scope"), "{error}");
     }
@@ -1005,23 +1014,33 @@ mod tests {
     fn credentials_need_an_account_key_and_lowercase_guid() {
         let mut credentials = Credentials::default();
         assert!(!valid(&credentials));
-        credentials.extra.insert("account_id".to_owned(), "1".to_owned());
-        credentials.extra.insert("loginkey".to_owned(), "K".to_owned());
         credentials
             .extra
-            .insert("client_guid".to_owned(), "ABCDEF0123456789ABCDEF0123456789".to_owned());
+            .insert("account_id".to_owned(), "1".to_owned());
+        credentials
+            .extra
+            .insert("loginkey".to_owned(), "K".to_owned());
+        credentials.extra.insert(
+            "client_guid".to_owned(),
+            "ABCDEF0123456789ABCDEF0123456789".to_owned(),
+        );
         assert!(!valid(&credentials), "the guid must be lowercase hex");
-        credentials
-            .extra
-            .insert("client_guid".to_owned(), "abcdef0123456789abcdef0123456789".to_owned());
+        credentials.extra.insert(
+            "client_guid".to_owned(),
+            "abcdef0123456789abcdef0123456789".to_owned(),
+        );
         assert!(valid(&credentials));
     }
 
     #[test]
     fn a_deadline_follows_the_renewal_policy() {
         let mut credentials = Credentials::default();
-        credentials.extra.insert("renewed_at".to_owned(), "1000".to_owned());
-        credentials.extra.insert("renew_interval".to_owned(), "0".to_owned());
+        credentials
+            .extra
+            .insert("renewed_at".to_owned(), "1000".to_owned());
+        credentials
+            .extra
+            .insert("renew_interval".to_owned(), "0".to_owned());
         assert_eq!(deadline(&credentials), 1000 + DEFAULT_RENEW_INTERVAL);
     }
 
