@@ -138,12 +138,14 @@ wx-dump completions bash > ~/.local/share/bash-completion/completions/wx-dump
 `check-qr` 用返回的 `session` 随时轮询，两端可跨进程：
 
 ```bash
-wx-dump login get-qr        # → {session, qr_url, expires_in}
+wx-dump login get-qr        # → {session, channel, qr_url, expires_in}
 wx-dump login check-qr --session <session>   # → waiting/scanned/confirmed/…
+wx-dump login --channel gameassist           # 手游助手扫码
 ```
 
 | 选项 | 适用 | 默认 | 说明 |
 |---|---|---|---|
+| `--channel <渠道>` | 交互模式 / `get-qr` | `appstore` | `appstore`、`gameassist`、`pcmgr`、`qbbrowser`；非法值会列出可用渠道 |
 | `--wait <秒>` | 交互模式 | `180` | 展示二维码后轮询多久 |
 | `--qr-out <文件>` | 交互模式 / `get-qr` | — | 同时写出 PNG 二维码 |
 | `--no-terminal` | 交互模式 | 关 | 不把二维码打到终端 |

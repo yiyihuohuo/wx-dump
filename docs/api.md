@@ -229,17 +229,26 @@ wx-dump --server --bind 127.0.0.1:8788 --workspace ~/wxapkg-workspace
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/ilink/status` | 引擎实现、当前账号（`null` 表示未登录）、过期警告 |
-| `POST` | `/api/ilink/login/qr` | 发码；请求体可为空，返回 `sessionId`、`qrContent`、`qrImage`、`expiresIn` |
+| `GET` | `/api/ilink/channels` | 登录渠道列表：`id`、`name`、`available`、`default`（界面据此生成渠道选择） |
+| `POST` | `/api/ilink/login/qr` | 发码；请求体可为空或 `{"product":"appstore"\|"gameassist"\|"pcmgr"\|"qbbrowser"}`（缺省 appstore），返回 `sessionId`、`qrContent`、`qrImage`、`expiresIn`、`product`、`channelName` |
 | `POST` | `/api/ilink/login/check` | 轮询；请求体 `{"sessionId":"…"}`，返回 `waiting` / `scanned` / `confirmed` / `expired` / `cancelled` |
+| `GET` | `/api/ilink/accounts` | 已记住的账号，每个带 `provider`、`providerName`、`identity` |
+| `POST` | `/api/ilink/account/select` | 切换当前账号；请求体 `{"identity":"appstore:<openid>"}`，或旧的 `{"openid":"…"}`，可再加 `"provider"` 限定渠道 |
+| `POST` | `/api/ilink/account/keepalive` | 续期当前账号；`{"all":true}` 覆盖全部账号与渠道 |
 | `GET` | `/api/ilink/recent?page=1&size=30` | 最近使用，返回 `total`、`page`、`size`、`items` |
 | `POST` | `/api/ilink/info` | 请求体 `{"appid":"wx…"}` 或 `{"username":"gh_…@app"}` |
 | `POST` | `/api/ilink/download` | 下载；可同时 `unpack` / `beautify` |
 | `DELETE` | `/api/ilink/account` | 删除当前账号及其缓存，返回 `{"deleted":true}` |
+| `DELETE` | `/api/ilink/account/{identity}` | 删除一个账号；`{identity}` 可为 `appstore:<openid>` 或裸 openid |
 | `GET` | `/api/ilink/icons/{name}` | 缓存的图标字节 |
 | `GET` | `/api/ilink/qr.svg?content=…` | 把二维码内容渲染为 SVG |
 
 `login/check` 的 `confirmed` 响应同时带上 `nickName`、`avatar`、`openid`，调用方无需再查一次
 `status`。二维码内容在 `confirmed` 之前有效；过期后重新调用 `login/qr`。
+
+账号按 `(provider, identity)` 区分，同一微信在不同渠道可以并存；`identity` 形如
+`appstore:<openid>`、`gameassist:<openid>`、`qbbrowser:<openid>`、`pcmgr:<accountId>`。
+老的只传 openid 的调用仍然有效，会匹配任意渠道。
 
 `download` 请求体：
 
