@@ -114,7 +114,6 @@ fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Resul
             .collect();
         for cookie in cookies {
             if let Some((name, value)) = ual::split_cookie(&cookie) {
-                absorb(&mut credentials, &name, &value);
                 ual::set_cookie(&mut jar, name, value);
             }
         }
@@ -130,14 +129,18 @@ fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Resul
         };
     }
 
-    // The gateway sometimes answers the whole token set as JSON instead of cookies.
-    if credentials.access_token.is_empty() {
-        match parse_answer(&body) {
-            Ok(parsed) => merge(&mut credentials, parsed),
-            // A refusal is the service's answer, not a shape problem: surface it.
-            Err(err @ Error::Upstream(_)) => return Err(err),
-            Err(_) => {}
-        }
+    // The reference client reads the JSON envelope first and only fills gaps from
+    // cookies: the callback cookies carry the short `snsapi_login` scope, while the
+    // envelope carries the granted pair. Applying the cookies first would hide the
+    // runtime scope and make a valid authorization look under-scoped.
+    match parse_answer(&body) {
+        Ok(parsed) => merge(&mut credentials, parsed),
+        // A refusal is the service's answer, not a shape problem: surface it.
+        Err(err @ Error::Upstream(_)) => return Err(err),
+        Err(_) => {}
+    }
+    for (name, value) in &jar {
+        absorb(&mut credentials, name, value);
     }
     // And the HTML hop may write the cookies from script rather than headers.
     if credentials.access_token.is_empty() {
@@ -574,6 +577,23 @@ mod tests {
         let error = exchange_at(&base, "CODE", "12.5", agent()).unwrap_err();
         handle.join().unwrap();
         assert!(error.to_string().contains("-109"), "{error}");
+    }
+
+    #[test]
+    fn the_envelope_scope_wins_over_a_short_cookie_scope() {
+        // The callback cookie carries the ordinary login scope while the answer
+        // body carries the granted pair; reading cookies first would reject a
+        // perfectly valid authorization.
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow7; Path=/\r\nSet-Cookie: scope=snsapi_login; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let body = r#"{"code":0,"userInfo":{"openId":"ow7","accessToken":"at7","refreshToken":"rt7","scope":"snsapi_login,snsapi_runtime_pcsdk","expiresIn":7200}}"#;
+        let (base, _, handle) = serve(vec![
+            redirect,
+            answer("200 OK", "application/json", body.as_bytes()),
+        ]);
+        let credentials = exchange_at(&base, "CODE", "12.5", agent()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.access_token, "at7");
+        assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
     }
 
     #[test]

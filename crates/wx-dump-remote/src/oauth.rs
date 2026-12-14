@@ -385,6 +385,24 @@ fn now_millis() -> i64 {
 }
 
 /// Percent-encodes one query value, leaving the characters the upstream expects.
+/// Percent-encodes everything outside the RFC 3986 unreserved set.
+///
+/// The QR parameter values must be escaped as one value: a redirect that keeps a raw
+/// `?login_type=…` would reach WeChat as separate top-level parameters, and the service
+/// then treats it as a different (unregistered) callback.
+pub(crate) fn percent_encode_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte))
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {

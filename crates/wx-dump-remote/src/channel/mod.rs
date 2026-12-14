@@ -101,6 +101,12 @@ pub(crate) struct ChannelSpec {
     pub identity: IdentityMode,
     pub fast_login: bool,
     pub self_redirect: bool,
+    /// Whether the QR parameters must be escaped as single values.
+    ///
+    /// The App Store page tolerates a raw `?login_type=…` inside its redirect (and its
+    /// original URL is kept byte for byte); the other channels register a callback whose
+    /// query must survive as part of the redirect value.
+    pub strict_encoding: bool,
     /// Whether the exchange/buffer side of the channel exists yet.
     pub available: bool,
 }
@@ -122,6 +128,7 @@ static APPSTORE: ChannelSpec = ChannelSpec {
     identity: IdentityMode::AppstoreCookies,
     fast_login: true,
     self_redirect: true,
+    strict_encoding: false,
     available: true,
 };
 
@@ -129,12 +136,16 @@ static GAMEASSIST: ChannelSpec = ChannelSpec {
     id: "gameassist",
     name: "手游助手",
     appid: "wxef99873dbfab493c",
-    redirect: "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth",
+    // The callback query is part of the registered redirect: without it WeChat
+    // grants only `snsapi_login` and the hand-back afterwards has no runtime
+    // scope, which the login-buffer gateway refuses.
+    redirect: "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth?login_type=wx&domain=1&syzs_prefix=",
     scope: "snsapi_login,snsapi_runtime_pcsdk",
     state: StateRule::Numeric,
     identity: IdentityMode::None,
     fast_login: true,
     self_redirect: true,
+    strict_encoding: true,
     available: true,
 };
 
@@ -148,6 +159,7 @@ static PCMGR: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
+    strict_encoding: true,
     available: true,
 };
 
@@ -161,6 +173,7 @@ static QQBROWSER: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
+    strict_encoding: true,
     available: true,
 };
 
@@ -207,12 +220,19 @@ pub(crate) fn new_state(spec: &ChannelSpec) -> (String, String, ClientIdentity) 
 
 /// Builds the QR page URL for one attempt.
 pub(crate) fn qr_url(spec: &ChannelSpec, state: &str) -> String {
+    let encode = |value: &str| {
+        if spec.strict_encoding {
+            oauth::percent_encode_value(value)
+        } else {
+            oauth::percent_encode(value)
+        }
+    };
     let mut url = format!(
         "{}?appid={}&redirect_uri={}&response_type=code&scope={}",
         oauth::QR_CONNECT_URL,
         spec.appid,
-        oauth::percent_encode(spec.redirect),
-        oauth::percent_encode(spec.scope),
+        encode(spec.redirect),
+        encode(spec.scope),
     );
     if spec.self_redirect {
         url.push_str("&self_redirect=true");
@@ -379,6 +399,21 @@ mod tests {
         assert_eq!(qr_user_agent(spec(Channel::Appstore)), oauth::YYB_USER_AGENT);
         assert_eq!(qr_user_agent(spec(Channel::Pcmgr)), crate::http::USER_AGENT);
     }
+    #[test]
+    fn the_gameassist_page_registers_the_callback_query_and_runtime_scope() {
+        let url = qr_url(spec(Channel::GameAssist), "12.5");
+        // The registered redirect includes its query; WeChat only grants the
+        // runtime scope when that exact callback is presented.
+        assert!(
+            url.contains(
+                "redirect_uri=https%3A%2F%2Fyybadaccess.3g.qq.com%2Fsyzslogin%2Fsyzs_oauth%3Flogin_type%3Dwx%26domain%3D1%26syzs_prefix%3D"
+            ),
+            "{url}"
+        );
+        assert!(url.contains("scope=snsapi_login%2Csnsapi_runtime_pcsdk"), "{url}");
+        assert!(url.contains("fast_login=1"), "{url}");
+    }
+
     #[test]
     fn every_channel_has_its_own_identity() {
         let now = crate::store::now();
