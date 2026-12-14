@@ -889,19 +889,9 @@ mod remote_impl {
         })
     }
 
-    /// Splits `provider:identity` into its parts; a bare identity keeps the given provider.
-    fn split_identity(
-        value: &str,
-        provider: Option<wx_dump_remote::Channel>,
-    ) -> (Option<wx_dump_remote::Channel>, &str) {
-        match value.split_once(':') {
-            Some((prefix, rest))
-                if !rest.is_empty() && wx_dump_remote::Channel::from_id(prefix).is_some() =>
-            {
-                (wx_dump_remote::Channel::from_id(prefix), rest)
-            }
-            _ => (provider, value),
-        }
+    /// Reads the optional `provider` filter, naming the valid values when it is wrong.
+    fn parse_provider(value: Option<&str>) -> std::result::Result<Option<wx_dump_remote::Channel>, String> {
+        value.map(parse_channel).transpose()
     }
 
     fn account_view(remote: &Remote) -> Value {
@@ -998,7 +988,7 @@ mod remote_impl {
                 StatusCode::BAD_REQUEST,
             );
         }
-        let provider = match body.provider.as_deref().map(parse_channel).transpose() {
+        let provider = match parse_provider(body.provider.as_deref()) {
             Ok(provider) => provider,
             Err(message) => {
                 return failure(
@@ -1010,9 +1000,9 @@ mod remote_impl {
                 )
             }
         };
-        // `gameassist:<openid>` is accepted in place of a separate `provider` field.
-        let (provider, identity) = split_identity(&wanted, provider);
-        let identity = identity.to_owned();
+        // The value is the stored identity (`appstore:<openid>`) or a bare openid;
+        // the store accepts both, so no prefix surgery happens here.
+        let identity = wanted;
         let response_identity = identity.clone();
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
@@ -1064,7 +1054,7 @@ mod remote_impl {
         }
     }
 
-    /// Deletes one remembered account by openid path segment. `provider:openid` works too.
+    /// Deletes one remembered account by its identity or openid path segment.
     pub(super) async fn account_delete_one(Path(wanted): Path<String>) -> Response {
         let wanted = wanted.trim().to_owned();
         if wanted.is_empty() {
@@ -1076,22 +1066,17 @@ mod remote_impl {
                 StatusCode::BAD_REQUEST,
             );
         }
-        let (provider, identity) = split_identity(&wanted, None);
-        let identity = identity.to_owned();
-        let (response_provider, response_identity) = (provider, identity.clone());
+        let identity = wanted;
+        let response_identity = identity.clone();
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
-            remote.delete_account_in(provider, &identity)
+            remote.delete_account_in(None, &identity)
         })
         .await
         {
             Ok(Ok(true)) => success(
                 "ilink account delete one",
-                json!({
-                    "deleted": true,
-                    "openid": response_identity,
-                    "provider": response_provider.map(|channel| channel.id()),
-                }),
+                json!({ "deleted": true, "openid": response_identity }),
             ),
             Ok(Ok(false)) => failure(
                 "ilink account delete one",
@@ -1638,21 +1623,13 @@ mod remote_impl {
         use super::*;
 
         #[test]
-        fn an_identity_may_carry_its_channel() {
-            let (provider, identity) = split_identity("appstore:ow123", None);
-            assert_eq!(provider, Some(wx_dump_remote::Channel::Appstore));
-            assert_eq!(identity, "ow123");
-
-            // A bare identity keeps whatever the request said.
-            let (provider, identity) =
-                split_identity("ow123", Some(wx_dump_remote::Channel::Pcmgr));
-            assert_eq!(provider, Some(wx_dump_remote::Channel::Pcmgr));
-            assert_eq!(identity, "ow123");
-
-            // A prefix that is not a channel belongs to the identity.
-            let (provider, identity) = split_identity("weird:ow123", None);
-            assert_eq!(provider, None);
-            assert_eq!(identity, "weird:ow123");
+        fn the_provider_filter_is_optional_and_validated() {
+            assert_eq!(parse_provider(None).unwrap(), None);
+            assert_eq!(
+                parse_provider(Some("pcmgr")).unwrap(),
+                Some(wx_dump_remote::Channel::Pcmgr)
+            );
+            assert!(parse_provider(Some("syzs")).is_err());
         }
 
         #[test]

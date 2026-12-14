@@ -58,6 +58,23 @@ pub struct Store {
     root: PathBuf,
 }
 
+/// Whether `account` answers to `identity`, optionally limited to one channel.
+///
+/// Accounts are stored under `provider:identity` (`appstore:<openid>`), but callers
+/// have used the bare openid since before channels existed, so both spellings must
+/// address the same row.
+fn account_matches(account: &Account, provider: Option<Channel>, identity: &str) -> bool {
+    if provider.is_some_and(|wanted| account.provider != wanted) {
+        return false;
+    }
+    let effective = account.effective_identity();
+    effective == identity
+        || account.openid.as_deref() == Some(identity)
+        || effective
+            .split_once(':')
+            .is_some_and(|(_, rest)| !rest.is_empty() && rest == identity)
+}
+
 impl Store {
     /// Opens the store at the platform's standard location.
     pub fn open() -> Result<Self> {
@@ -98,6 +115,7 @@ impl Store {
     fn accounts_dir(&self) -> PathBuf {
         self.root.join("accounts")
     }
+
 
     /// Stable, filesystem-safe key for an account. openid when present, otherwise
     /// a hash of nick+device+updated_at so two nameless accounts still differ.
@@ -247,10 +265,13 @@ impl Store {
 
     /// Selects a remembered account by channel identity. A `None` provider
     /// matches any channel, which keeps older callers working.
+    ///
+    /// The reference may be the stored identity (`appstore:<openid>`), a bare
+    /// openid, or the part after the channel prefix when a provider is given:
+    /// every caller generation so far has used one of those.
     pub fn select_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
         let found = self.accounts()?.into_iter().find(|account| {
-            account.effective_identity() == identity
-                && provider.is_none_or(|wanted| account.provider == wanted)
+            account_matches(account, provider, identity)
         });
         match found {
             Some(account) => {
@@ -270,10 +291,9 @@ impl Store {
     /// Deletes every stored copy of one (provider, identity).
     pub fn delete_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
         let current = self.account()?;
-        let deleting_current = current.as_ref().is_some_and(|account| {
-            account.effective_identity() == identity
-                && provider.is_none_or(|wanted| account.provider == wanted)
-        });
+        let deleting_current = current
+            .as_ref()
+            .is_some_and(|account| account_matches(account, provider, identity));
 
         // Decide the replacement from the remaining files BEFORE deleting, so
         // the legacy mirror cannot be folded back in by a later read.
@@ -291,9 +311,7 @@ impl Store {
                 let Ok(account) = serde_json::from_str::<Account>(&text) else {
                     continue;
                 };
-                if account.effective_identity() == identity
-                    && provider.is_none_or(|wanted| account.provider == wanted)
-                {
+                if account_matches(&account, provider, identity) {
                     stale.push(path);
                 } else {
                     others.push(account);
@@ -498,6 +516,33 @@ mod tests {
             updated_at: updated,
             ..Account::default()
         }
+    }
+
+    #[test]
+    fn an_account_answers_to_its_identity_and_its_openid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let pcmgr = Account {
+            provider: Channel::Pcmgr,
+            identity: "pcmgr:42".to_owned(),
+            openid: Some("ow9".to_owned()),
+            nick_name: "管家".to_owned(),
+            state: AccountState::Online,
+            updated_at: 2,
+            ..Account::default()
+        };
+        store.save_account(pcmgr).unwrap();
+
+        // The GUI sends the stored identity; older callers send the openid.
+        assert!(store.select_account_in(None, "pcmgr:42").unwrap());
+        assert!(store.select_account_in(None, "ow9").unwrap());
+        // A provider filter plus the bare part still addresses the same row.
+        assert!(store.select_account_in(Some(Channel::Pcmgr), "42").unwrap());
+        // But the filter must not cross channels.
+        assert!(!store.select_account_in(Some(Channel::Appstore), "pcmgr:42").unwrap());
+
+        assert!(store.delete_account_in(None, "pcmgr:42").unwrap());
+        assert!(store.accounts().unwrap().is_empty());
     }
 
     #[test]
