@@ -71,6 +71,84 @@ fn keepalive_lock(openid: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// Background retry gate, keyed by `provider:identity`.
+static KEEPALIVE_RETRY: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+
+/// Key that identifies one account for locking and retry bookkeeping.
+fn keepalive_key(account: &Account) -> String {
+    format!("{}:{}", account.provider.id(), account.effective_identity())
+}
+
+fn keepalive_retry_at(key: &str) -> Option<i64> {
+    let retries = KEEPALIVE_RETRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let retries = retries.lock().unwrap_or_else(|err| err.into_inner());
+    retries.get(key).copied()
+}
+
+fn keepalive_set_retry(key: &str, at: i64) {
+    let retries = KEEPALIVE_RETRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut retries = retries.lock().unwrap_or_else(|err| err.into_inner());
+    retries.insert(key.to_owned(), at);
+}
+
+fn keepalive_clear_retry(key: &str) {
+    let retries = KEEPALIVE_RETRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut retries = retries.lock().unwrap_or_else(|err| err.into_inner());
+    retries.remove(key);
+}
+
+/// When to try a failed account again.
+///
+/// A rejection that arrives with time left on the credential is worth retrying
+/// soon; once the window has closed, retrying every tick only repeats a refused
+/// request upstream. Transport failures get the plain five-minute backoff.
+fn keepalive_retry_delay(err: &Error, deadline: i64, now: i64) -> i64 {
+    if !matches!(err, Error::Upstream(_)) {
+        return 300;
+    }
+    let remaining = deadline - now;
+    if remaining <= 0 {
+        return 900;
+    }
+    (remaining / 2).clamp(30, 300)
+}
+
+fn keepalive_retry_at_after(err: &Error, account: &Account) -> i64 {
+    let now = store::now();
+    let deadline = account
+        .session
+        .as_ref()
+        .and_then(|session| session.credentials.as_ref())
+        .map(|credentials| channel::deadline(credentials.provider, credentials))
+        .unwrap_or(0);
+    now + keepalive_retry_delay(err, deadline, now)
+}
+
+/// Whether the service said the credentials themselves are dead.
+///
+/// WeChat's documented revocation codes, or an explicit invalid/expired refresh
+/// token, are conclusive. Everything else (transport, proxy, HTTP body noise)
+/// must not mark an account expired.
+fn definitive_credential_failure(err: &Error) -> bool {
+    let Error::Upstream(message) = err else {
+        return false;
+    };
+    let text = message.to_ascii_lowercase();
+    if ["40030", "42002", "42007"]
+        .iter()
+        .any(|code| text.contains(code))
+    {
+        return true;
+    }
+    let refresh_token = text.contains("refresh token")
+        || text.contains("refresh_token")
+        || text.contains("刷新");
+    let invalid = ["invalid", "expired", "expire", "无效", "过期", "失效"]
+        .iter()
+        .any(|word| text.contains(word));
+    refresh_token && invalid
+}
+
 /// Ceiling for a single upstream fetch, however deep the page is.
 const RECENT_FETCH_MAX: u32 = 500;
 
@@ -221,41 +299,82 @@ impl Remote {
     pub fn keepalive_current_with(&self, ahead_secs: i64) -> Result<Account> {
         let current = self.store.account()?
             .ok_or_else(|| Error::InvalidArgument("no signed-in account to keep alive".to_owned()))?;
-        let openid = match &current.openid {
-            Some(id) if !id.trim().is_empty() => id.clone(),
-            _ => "current".to_owned(),
-        };
-        let account_lock = keepalive_lock(&format!("{}:{openid}", current.provider.id()));
+        let account_lock = keepalive_lock(&keepalive_key(&current));
         let _guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
         let mut account = self.store.account()?
             .ok_or_else(|| Error::InvalidArgument("no signed-in account to keep alive".to_owned()))?;
+        // A manual check ignores the background retry backoff: the user asked now.
         self.keepalive_account(&mut account, ahead_secs)?;
         Ok(account)
     }
 
-    /// Renews every remembered account that is close to expiry.
+    /// Renews every remembered account that is due, four at a time.
+    ///
+    /// Accounts are independent, so a slow channel must not delay the others; the
+    /// server calls this every couple of minutes and a sequential loop over four
+    /// accounts can outlast the interval.
     pub fn keepalive_all(&self, ahead_secs: i64) -> Vec<Result<Account>> {
         let accounts = match self.store.accounts() {
             Ok(accounts) => accounts,
             Err(err) => return vec![Err(err)],
         };
-        let mut out = Vec::with_capacity(accounts.len());
-        for mut account in accounts {
-            let openid = match &account.openid {
-                Some(id) if !id.trim().is_empty() => Some(id.clone()),
-                _ => None,
-            }.or_else(|| account.session.as_ref()
-                .and_then(|session| session.credentials.as_ref())
-                .map(|ual| ual.open_id.clone())
-                .filter(|id| !id.trim().is_empty()))
-                .unwrap_or_else(|| "unknown".to_owned());
-            let account_lock = keepalive_lock(&format!("{}:{openid}", account.provider.id()));
-            let guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
-            let result = self.keepalive_account(&mut account, ahead_secs).map(|()| account.clone());
-            drop(guard);
-            out.push(result);
+        if accounts.is_empty() {
+            return Vec::new();
         }
-        out
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<Result<Account>>>> =
+            Mutex::new((0..accounts.len()).map(|_| None).collect());
+        let workers = accounts.len().min(4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(mut account) = accounts.get(index).cloned() else {
+                        break;
+                    };
+                    let outcome = self.keepalive_one(&mut account, ahead_secs);
+                    if let Ok(mut slots) = results.lock() {
+                        slots[index] = Some(outcome);
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(|err| err.into_inner())
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// One background attempt, including the retry backoff after a failure.
+    fn keepalive_one(&self, account: &mut Account, ahead_secs: i64) -> Result<Account> {
+        let key = keepalive_key(account);
+        if keepalive_retry_at(&key).is_some_and(|at| store::now() < at) {
+            return Ok(account.clone());
+        }
+        let account_lock = keepalive_lock(&key);
+        let _guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
+        // Re-read under the lock: a re-scan may have replaced the record.
+        let mut latest = match self
+            .store
+            .accounts()?
+            .into_iter()
+            .find(|stored| keepalive_key(stored) == key)
+        {
+            Some(latest) => latest,
+            None => return Ok(account.clone()),
+        };
+        match self.keepalive_account(&mut latest, ahead_secs) {
+            Ok(()) => {
+                keepalive_clear_retry(&key);
+                Ok(latest)
+            }
+            Err(err) => {
+                keepalive_set_retry(&key, keepalive_retry_at_after(&err, &latest));
+                Err(err)
+            }
+        }
     }
 
     fn keepalive_account(&self, account: &mut Account, ahead_secs: i64) -> Result<()> {
@@ -265,18 +384,38 @@ impl Remote {
         let mut credentials = session.credentials.clone()
             .ok_or_else(|| Error::InvalidArgument("account has no channel credentials".to_owned()))?;
 
+        // A confirmed revocation is not retried: only a new scan can replace it,
+        // and retrying would just repeat the refused request upstream.
+        if account.state == AccountState::Stale {
+            return Ok(());
+        }
         let provider = credentials.provider;
-        let deadline = channel::deadline(provider, &credentials)
-            .max(session.update_time + credentials.expires_in);
-        if deadline > now + ahead_secs {
+        if !channel::due(provider, &credentials, now, ahead_secs) {
             // Nothing to do yet; the server checks often and refreshes early,
             // not on a fixed "rotate every tick" schedule.
             return Ok(());
         }
-
         // The channel knows its own renewal chain (App Store: refresh, then one
         // signed check-login when the gateway wraps the rejection with -109).
-        channel::refresh(provider, &mut credentials)?;
+        if let Err(err) = channel::refresh(provider, &mut credentials) {
+            // Only a definitive credential rejection marks the account expired;
+            // a network or proxy failure says nothing about the session.
+            if definitive_credential_failure(&err) {
+                account.state = AccountState::Stale;
+                account.updated_at = store::now();
+                let _ = self.store.save_account(account.clone());
+            }
+            return Err(err);
+        }
+
+        // A re-scan during the network call must win: its account and credentials
+        // are newer than the ones this refresh rotated.
+        if !self.account_unchanged(account)? {
+            return Err(Error::Protocol(
+                "the account changed during renewal; the rotated credentials were discarded"
+                    .to_owned(),
+            ));
+        }
 
         // Save the rotated credentials BEFORE doing any further network work.
         // A later buffer failure must never lose the new access token.
@@ -299,6 +438,17 @@ impl Remote {
         }
         account.updated_at = store::now();
         self.store.save_account(account.clone())
+    }
+
+    /// Whether the stored record is still the one this refresh started from.
+    fn account_unchanged(&self, snapshot: &Account) -> Result<bool> {
+        let key = keepalive_key(snapshot);
+        Ok(self
+            .store
+            .accounts()?
+            .into_iter()
+            .find(|stored| keepalive_key(stored) == key)
+            .is_some_and(|stored| stored.updated_at == snapshot.updated_at))
     }
 
     /// The remembered account, when one is signed in.
@@ -678,6 +828,51 @@ mod tests {
             session: Some(session),
             ..Account::default()
         }
+    }
+
+    #[test]
+    fn a_rejection_is_not_mistaken_for_a_dead_session() {
+        assert!(definitive_credential_failure(&Error::Upstream(
+            "the renewal was refused (ret 0, code 40030)".to_owned()
+        )));
+        assert!(definitive_credential_failure(&Error::Upstream(
+            "invalid refresh_token".to_owned()
+        )));
+        // A gateway wrapper code alone proves nothing about the refresh token.
+        assert!(!definitive_credential_failure(&Error::Upstream(
+            "the renewal was refused (ret 0, code -109)".to_owned()
+        )));
+        assert!(!definitive_credential_failure(&Error::Network(
+            "the renewal request failed: timed out".to_owned()
+        )));
+    }
+
+    #[test]
+    fn retry_delay_shortens_as_the_deadline_closes() {
+        let upstream = Error::Upstream("refused".to_owned());
+        assert_eq!(keepalive_retry_delay(&upstream, 1_000, 0), 300);
+        assert_eq!(keepalive_retry_delay(&upstream, 200, 0), 100);
+        assert_eq!(keepalive_retry_delay(&upstream, 10, 0), 30);
+        assert_eq!(keepalive_retry_delay(&upstream, 0, 0), 900);
+        assert_eq!(
+            keepalive_retry_delay(&Error::Network("timeout".to_owned()), 0, 0),
+            300
+        );
+    }
+
+    #[test]
+    fn a_rescan_during_renewal_invalidates_the_snapshot() {
+        let (_dir, remote) = remote();
+        let mut stored = due_account(Channel::Appstore);
+        stored.updated_at = 100;
+        remote.store().save_account(stored.clone()).unwrap();
+        assert!(remote.account_unchanged(&stored).unwrap());
+
+        // A re-scan writes a newer record; the rotated credentials must be dropped.
+        let mut newer = stored.clone();
+        newer.updated_at = 200;
+        remote.store().save_account(newer).unwrap();
+        assert!(!remote.account_unchanged(&stored).unwrap());
     }
 
     #[test]

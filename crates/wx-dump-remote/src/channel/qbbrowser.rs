@@ -306,18 +306,16 @@ fn ticket_fields(buffer: &str) -> Result<BTreeMap<u32, String>> {
 
 /// Applies the reported lifetime.
 ///
-/// An omitted lifetime keeps a still-valid deadline; with none at all the
-/// ordinary two-hour window is assumed, because a zero deadline would otherwise
-/// make every keepalive tick renew the token.
+/// A lifetime the service did not report is not invented: the reference client
+/// leaves the deadline empty and its scheduler then never renews that token.
+/// The account keeps working until a protocol call fails, which is the only
+/// evidence the browser token actually lapsed.
 fn record_lifetime(credentials: &mut Credentials, expires_in: i64) {
     let now = crate::store::now();
     credentials.refreshed_at = now;
     if (1..=MAX_LIFETIME).contains(&expires_in) {
         credentials.expires_in = expires_in;
         credentials.expires_at = now + expires_in;
-    } else if credentials.expires_at <= now {
-        credentials.expires_in = 7200;
-        credentials.expires_at = now + 7200;
     }
 }
 
@@ -610,13 +608,14 @@ mod tests {
     }
 
     #[test]
-    fn an_omitted_lifetime_takes_the_ordinary_window() {
-        // Without it the deadline would stay zero and every keepalive tick would
-        // renew the token.
+    fn an_omitted_lifetime_is_not_invented() {
+        // The reference client schedules no renewal for a token without an
+        // upstream lifetime; a made-up deadline would renew it on every tick.
         let mut credentials = Credentials::default();
         record_lifetime(&mut credentials, 0);
-        assert_eq!(credentials.expires_in, 7200);
-        assert!(credentials.expires_at > crate::store::now());
+        assert_eq!(credentials.expires_in, 0);
+        assert_eq!(credentials.expires_at, 0);
+        assert_eq!(deadline(&credentials), 0);
     }
 
     #[test]
