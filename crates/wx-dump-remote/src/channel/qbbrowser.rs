@@ -97,6 +97,10 @@ fn fetch_buffer(base: &str, credentials: &Credentials) -> Result<String> {
         login_buffer: String,
         #[serde(default)]
         err_code: Option<Value>,
+        // The gateway's reason matters: 10002 covers both a stale token and a
+        // scan that granted only the ordinary login scope.
+        #[serde(default, alias = "errmsg", alias = "msg")]
+        err_msg: String,
     }
 
     let mut input = serde_json::Map::new();
@@ -124,8 +128,14 @@ fn fetch_buffer(base: &str, credentials: &Credentials) -> Result<String> {
     // Proto3 gateways omit a zero code; an explicit refusal still fails.
     if let Some(code) = answer.err_code.as_ref().and_then(Value::as_i64) {
         if code != 0 {
+            let reason = answer.err_msg.trim();
+            let hint = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {reason}")
+            };
             return Err(Error::Upstream(format!(
-                "the QQ Browser buffer request was refused (code {code})"
+                "the QQ Browser buffer request was refused (code {code}){hint}"
             )));
         }
     }
