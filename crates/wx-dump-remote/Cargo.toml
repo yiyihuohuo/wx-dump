@@ -30,6 +30,7 @@ rand = { workspace = true }
 tempfile = { workspace = true }
 prost = "0.14.3"
 md-5 = "0.10.6"
+rsa = { version = "0.9", default-features = false, features = ["std"] }
 zstd = "0.14.3"
 
 [features]

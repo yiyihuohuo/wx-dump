@@ -45,7 +45,7 @@ pub(crate) fn text(seen: &Seen, index: usize) -> String {
 pub(crate) fn body(seen: &Seen, index: usize) -> Vec<u8> {
     let requests = seen.lock().unwrap();
     let raw = &requests[index];
-    match find(&raw, b"\r\n\r\n") {
+    match find(raw, b"\r\n\r\n") {
         Some(split) => raw[split + 4..].to_vec(),
         None => Vec::new(),
     }

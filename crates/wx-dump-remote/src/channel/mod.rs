@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod gameassist;
+pub(crate) mod pcmgr;
 pub(crate) mod qbbrowser;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -59,8 +60,9 @@ impl Channel {
             .find(|channel| channel.id() == value)
     }
 
-    /// Whether a login on this channel can finish today. A channel becomes available
-    /// when its module is written; the dispatch `match`es and this flag move together.
+    /// Whether the channel's module is wired in — its exchange, buffer and
+    /// renewal exist. A channel flips this in its spec row when the module
+    /// lands; it says nothing about the upstream service being reachable.
     pub fn available(self) -> bool {
         spec(self).available
     }
@@ -146,7 +148,7 @@ static PCMGR: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
-    available: false,
+    available: true,
 };
 
 static QQBROWSER: ChannelSpec = ChannelSpec {
@@ -239,13 +241,6 @@ pub(crate) struct Profile {
     pub avatar: String,
 }
 
-fn not_implemented(channel: Channel) -> Error {
-    Error::InvalidArgument(format!(
-        "the {} channel is not implemented yet",
-        channel.id()
-    ))
-}
-
 /// Turns the confirmed scan into channel credentials.
 pub(crate) fn exchange(
     channel: Channel,
@@ -255,8 +250,8 @@ pub(crate) fn exchange(
     match channel {
         Channel::Appstore => crate::ual::exchange_code(code, &session.state, &session.identity),
         Channel::GameAssist => gameassist::exchange(code, session),
+        Channel::Pcmgr => pcmgr::exchange(code, session),
         Channel::Qbbrowser => qbbrowser::exchange(code, session),
-        _ => Err(not_implemented(channel)),
     }
 }
 
@@ -274,8 +269,8 @@ pub(crate) fn hydrate(channel: Channel, credentials: &mut Credentials) -> Result
             }
         }
         Channel::GameAssist => gameassist::hydrate(credentials),
+        Channel::Pcmgr => pcmgr::hydrate(credentials),
         Channel::Qbbrowser => qbbrowser::hydrate(credentials),
-        _ => Err(not_implemented(channel)),
     }
 }
 
@@ -289,8 +284,8 @@ pub(crate) fn login_buffer(
     match channel {
         Channel::Appstore => crate::ual::login_buffer(device, credentials),
         Channel::GameAssist => gameassist::login_buffer(credentials, device),
+        Channel::Pcmgr => pcmgr::login_buffer(credentials, device),
         Channel::Qbbrowser => qbbrowser::login_buffer(credentials, device),
-        _ => Err(not_implemented(channel)),
     }
 }
 
@@ -308,8 +303,8 @@ pub(crate) fn refresh(channel: Channel, credentials: &mut Credentials) -> Result
             Ok(())
         }
         Channel::GameAssist => gameassist::refresh(credentials),
+        Channel::Pcmgr => pcmgr::refresh(credentials),
         Channel::Qbbrowser => qbbrowser::refresh(credentials),
-        _ => Err(not_implemented(channel)),
     }
 }
 
@@ -318,8 +313,8 @@ pub(crate) fn deadline(channel: Channel, credentials: &Credentials) -> i64 {
     match channel {
         Channel::Appstore => credentials.expires_at,
         Channel::GameAssist => gameassist::deadline(credentials),
+        Channel::Pcmgr => pcmgr::deadline(credentials),
         Channel::Qbbrowser => qbbrowser::deadline(credentials),
-        _ => 0,
     }
 }
 
@@ -331,8 +326,8 @@ pub(crate) fn identity(channel: Channel, credentials: &Credentials) -> (String, 
             (format!("appstore:{}", credentials.open_id), openid)
         }
         Channel::GameAssist => gameassist::identity(credentials),
+        Channel::Pcmgr => pcmgr::identity(credentials),
         Channel::Qbbrowser => qbbrowser::identity(credentials),
-        _ => (String::new(), None),
     }
 }
 
