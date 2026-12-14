@@ -294,13 +294,20 @@ fn ticket_fields(buffer: &str) -> Result<BTreeMap<u32, String>> {
         .collect())
 }
 
-/// Applies the reported lifetime; an unknown one keeps the existing deadline.
+/// Applies the reported lifetime.
+///
+/// An omitted lifetime keeps a still-valid deadline; with none at all the
+/// ordinary two-hour window is assumed, because a zero deadline would otherwise
+/// make every keepalive tick renew the token.
 fn record_lifetime(credentials: &mut Credentials, expires_in: i64) {
     let now = crate::store::now();
     credentials.refreshed_at = now;
     if (1..=MAX_LIFETIME).contains(&expires_in) {
         credentials.expires_in = expires_in;
         credentials.expires_at = now + expires_in;
+    } else if credentials.expires_at <= now {
+        credentials.expires_in = 7200;
+        credentials.expires_at = now + 7200;
     }
 }
 
@@ -590,6 +597,16 @@ mod tests {
         assert_eq!(fetch_buffer(&base, &credentials).unwrap(), second);
         handle.join().unwrap();
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_omitted_lifetime_takes_the_ordinary_window() {
+        // Without it the deadline would stay zero and every keepalive tick would
+        // renew the token.
+        let mut credentials = Credentials::default();
+        record_lifetime(&mut credentials, 0);
+        assert_eq!(credentials.expires_in, 7200);
+        assert!(credentials.expires_at > crate::store::now());
     }
 
     #[test]
