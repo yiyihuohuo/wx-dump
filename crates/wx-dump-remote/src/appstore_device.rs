@@ -4,20 +4,25 @@
 
 //! App Store device identity and registration.
 //!
-//! Ported from the Go reference (`internal/qr/appstore_device.go`):
-//!
 //! * the App Store `guid` / OAuth `state` is a version-4 UUID drawn as 32 lowercase hex
 //!   characters;
-//! * a newly drawn guid is announced to the access gateway through
-//!   `wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe` by sending one masked WebSocket text
-//!   frame `{"guid":"<guid>","type":2}`, then closing the connection;
+//! * the device is registered on the access gateway through
+//!   `wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe` with one masked WebSocket text
+//!   frame `{"guid":"<guid>","type":1,"qimei36":"<36 hex>"}`;
+//! * the gateway answers `{"Ret":0,"Msg":"ok"}` and the connection must stay online for
+//!   the OAuth hand-back (`/pc_yyb/pcyyb_oauth`): a closed connection is refused with
+//!   HTTP 403 again;
 //! * registration is tried twice (300 ms apart) with a 15 s timeout;
 //! * a bound device identity (updating an existing account) keeps its `guid` and `qimei36`
 //!   and is registered again through the same subscribe channel before the QR is issued.
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
@@ -37,11 +42,29 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const REGISTER_ATTEMPTS: usize = 2;
 /// Delay between the two attempts.
 const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(300);
+/// Interval between client WebSocket pings while the subscribe connection is idle.
+const SUBSCRIBE_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Read timeout of the background subscribe reader: short enough to observe
+/// shutdown and send keepalive pings, long enough not to busy-loop.
+const SUBSCRIBE_READ_TICK: Duration = Duration::from_millis(500);
 /// WebSocket handshake magic string.
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+/// Stream owned by the subscribe connection.
+///
+/// `configure` applies socket timeouts to the *real* transport (the TLS wrapper
+/// exposes its underlying `TcpStream`), because a duplicated handle does not
+/// reliably propagate read timeouts on Windows.
+trait ReadWrite: Read + Write + Send {
+    fn configure(&self, read_timeout: Duration, write_timeout: Duration);
+}
+
+impl ReadWrite for TcpStream {
+    fn configure(&self, read_timeout: Duration, write_timeout: Duration) {
+        let _ = self.set_read_timeout(Some(read_timeout));
+        let _ = self.set_write_timeout(Some(write_timeout));
+    }
+}
 
 /// Normalises a stored device guid: lowercase, no dashes, exactly 32 hex characters.
 pub(crate) fn normalize_guid(raw: &str) -> Result<String> {
@@ -76,23 +99,20 @@ pub(crate) fn normalize_qimei36(raw: &str) -> String {
     }
 }
 
-/// The payload of the registration heartbeat frame, byte-compatible with Go's
-/// `json.Marshal(map[string]any{"guid": guid, "type": 2})`.
-pub(crate) fn register_payload(guid: &str) -> String {
-    format!("{{\"guid\":\"{guid}\",\"type\":2}}")
+/// The registration frame the gateway expects before the QR is issued.
+///
+/// Field order matches the protocol sample: `guid`, `type`, `qimei36`.
+pub(crate) fn register_payload(guid: &str, qimei36: &str) -> String {
+    format!("{{\"guid\":\"{guid}\",\"type\":1,\"qimei36\":\"{qimei36}\"}}")
 }
 
-/// Resolves the device identity for one App Store login.
-///
-/// Mirrors `resolveAppstoreDevice`:
-/// * a bound guid is normalised and, when `ensure_registered` is set, registered again;
-/// * an unbound login draws a fresh uuid-v4 guid and registers it before the QR is built;
-/// * a bound qimei36 is kept only when it is valid; otherwise the caller fills a fresh one.
+/// Resolves the device identity for one App Store login and keeps the subscribe
+/// registration online until the login is finished or abandoned.
 pub(crate) fn resolve_device(
     bound: Option<&ClientIdentity>,
     ensure_registered: bool,
 ) -> Result<ClientIdentity> {
-    resolve_device_with(bound, ensure_registered, subscribe_ping)
+    resolve_device_with(bound, ensure_registered, ensure_subscribe)
 }
 
 fn resolve_device_with<F>(
@@ -101,17 +121,23 @@ fn resolve_device_with<F>(
     mut register_one: F,
 ) -> Result<ClientIdentity>
 where
-    F: FnMut(&str) -> Result<()>,
+    F: FnMut(&str, &str) -> Result<()>,
 {
     if let Some(identity) = bound {
         if !identity.guid.trim().is_empty() {
             let guid = normalize_guid(&identity.guid)?;
+            let qimei = normalize_qimei36(&identity.qimei36);
+            let qimei = if qimei.is_empty() {
+                fresh_qimei36()
+            } else {
+                qimei
+            };
             if ensure_registered {
-                register_with_retry(&guid, &mut register_one)?;
+                register_with_retry(&guid, &qimei, &mut register_one)?;
             }
             return Ok(ClientIdentity {
                 guid,
-                qimei36: normalize_qimei36(&identity.qimei36),
+                qimei36: qimei,
             });
         }
     }
@@ -119,11 +145,12 @@ where
     let mut last_error: Option<Error> = None;
     for attempt in 0..REGISTER_ATTEMPTS {
         let guid = new_guid();
-        match register_one(&guid) {
+        let qimei = fresh_qimei36();
+        match register_one(&guid, &qimei) {
             Ok(()) => {
                 return Ok(ClientIdentity {
                     guid,
-                    qimei36: String::new(),
+                    qimei36: qimei,
                 })
             }
             Err(err) => last_error = Some(err),
@@ -140,13 +167,13 @@ where
     )))
 }
 
-fn register_with_retry<F>(guid: &str, register_one: &mut F) -> Result<()>
+fn register_with_retry<F>(guid: &str, qimei36: &str, register_one: &mut F) -> Result<()>
 where
-    F: FnMut(&str) -> Result<()>,
+    F: FnMut(&str, &str) -> Result<()>,
 {
     let mut last_error: Option<Error> = None;
     for attempt in 0..REGISTER_ATTEMPTS {
-        match register_one(guid) {
+        match register_one(guid, qimei36) {
             Ok(()) => return Ok(()),
             Err(err) => last_error = Some(err),
         }
@@ -162,19 +189,36 @@ where
     )))
 }
 
-/// Sends one registration heartbeat for `guid` over TLS.
-fn subscribe_ping(guid: &str) -> Result<()> {
-    let stream = dial_subscribe(SUBSCRIBE_HOST, SUBSCRIBE_PORT, REGISTER_TIMEOUT)?;
-    let mut tls = tls_connect(stream, SUBSCRIBE_HOST)?;
-    ws_handshake_and_send(
-        &mut *tls,
-        SUBSCRIBE_HOST,
-        SUBSCRIBE_PATH,
-        &register_payload(guid),
-    )?;
-    tls.flush()
-        .map_err(|err| Error::Network(format!("flushing the subscribe frame failed: {err}")))?;
-    Ok(())
+/// Re-registers `guid` and keeps the connection online, retrying once. Used when
+/// resuming a pending login or right before the OAuth hand-back.
+pub(crate) fn ensure_subscribe_retry(guid: &str, qimei36: &str) -> Result<()> {
+    register_with_retry(guid, qimei36, &mut ensure_subscribe)
+}
+
+/// Ensures the gateway has a live subscribe connection for this device.
+///
+/// The connection is kept in a process-wide registry and owned by a background
+/// reader; calling this again while it is still alive is a no-op.
+pub(crate) fn ensure_subscribe(guid: &str, qimei36: &str) -> Result<()> {
+    ensure_subscribe_with(guid, qimei36, open_subscribe_connection)
+}
+
+/// Closes and removes the live subscribe connection for this device.
+pub(crate) fn release_subscribe(guid: &str, qimei36: &str) {
+    let Ok(guid) = normalize_guid(guid) else {
+        return;
+    };
+    let qimei = normalize_qimei36(qimei36);
+    let key = (guid, qimei);
+    let removed = {
+        let mut registry = subscribe_registry()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        registry.remove(&key)
+    };
+    if let Some(mut conn) = removed {
+        conn.close();
+    }
 }
 
 // ---------------------------------------------------------------- proxy dialing
@@ -603,6 +647,65 @@ fn read_http_head(stream: &mut impl Read) -> Result<String> {
 
 // ---------------------------------------------------------------- TLS
 
+#[cfg(feature = "native-tls-backend")]
+struct NativeTlsIo(native_tls::TlsStream<TcpStream>);
+
+#[cfg(feature = "native-tls-backend")]
+impl Read for NativeTlsIo {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+#[cfg(feature = "native-tls-backend")]
+impl Write for NativeTlsIo {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(feature = "native-tls-backend")]
+impl ReadWrite for NativeTlsIo {
+    fn configure(&self, read_timeout: Duration, write_timeout: Duration) {
+        let tcp = self.0.get_ref();
+        let _ = tcp.set_read_timeout(Some(read_timeout));
+        let _ = tcp.set_write_timeout(Some(write_timeout));
+    }
+}
+
+#[cfg(all(not(feature = "native-tls-backend"), feature = "rustls-backend"))]
+struct RustlsIo(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
+
+#[cfg(all(not(feature = "native-tls-backend"), feature = "rustls-backend"))]
+impl Read for RustlsIo {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+#[cfg(all(not(feature = "native-tls-backend"), feature = "rustls-backend"))]
+impl Write for RustlsIo {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(all(not(feature = "native-tls-backend"), feature = "rustls-backend"))]
+impl ReadWrite for RustlsIo {
+    fn configure(&self, read_timeout: Duration, write_timeout: Duration) {
+        let _ = self.0.sock.set_read_timeout(Some(read_timeout));
+        let _ = self.0.sock.set_write_timeout(Some(write_timeout));
+    }
+}
+
 fn tls_connect(stream: TcpStream, host: &str) -> Result<Box<dyn ReadWrite>> {
     #[cfg(feature = "native-tls-backend")]
     {
@@ -612,7 +715,7 @@ fn tls_connect(stream: TcpStream, host: &str) -> Result<Box<dyn ReadWrite>> {
         let tls = connector
             .connect(host, stream)
             .map_err(|err| Error::Network(format!("TLS handshake with {host} failed: {err}")))?;
-        return Ok(Box::new(tls));
+        return Ok(Box::new(NativeTlsIo(tls)));
     }
     #[cfg(all(not(feature = "native-tls-backend"), feature = "rustls-backend"))]
     {
@@ -631,7 +734,7 @@ fn tls_connect(stream: TcpStream, host: &str) -> Result<Box<dyn ReadWrite>> {
         let connection = rustls::ClientConnection::new(Arc::new(config), server_name)
             .map_err(|err| Error::Protocol(format!("TLS client setup failed: {err}")))?;
         let tls = rustls::StreamOwned::new(connection, stream);
-        return Ok(Box::new(tls));
+        return Ok(Box::new(RustlsIo(tls)));
     }
     #[allow(unreachable_code)]
     {
@@ -642,16 +745,21 @@ fn tls_connect(stream: TcpStream, host: &str) -> Result<Box<dyn ReadWrite>> {
 
 // ---------------------------------------------------------------- WebSocket
 
-/// Performs the subscribe WebSocket handshake and sends one masked text frame.
+/// One parsed WebSocket frame from the subscribe gateway.
+#[derive(Debug, PartialEq, Eq)]
+enum WsFrame {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Close,
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+}
+
+/// Performs the subscribe WebSocket handshake.
 ///
 /// Kept generic over the stream so it can be exercised against a plain loopback socket in
 /// tests while production wraps it in TLS.
-fn ws_handshake_and_send<S: Read + Write + ?Sized>(
-    stream: &mut S,
-    host: &str,
-    path: &str,
-    payload: &str,
-) -> Result<()> {
+fn ws_handshake<S: Read + Write + ?Sized>(stream: &mut S, host: &str, path: &str) -> Result<()> {
     use rand::RngCore as _;
     let mut key_raw = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut key_raw);
@@ -681,7 +789,75 @@ fn ws_handshake_and_send<S: Read + Write + ?Sized>(
             "the subscribe handshake Accept check failed".to_owned(),
         ));
     }
-    ws_send_text(stream, payload)
+    Ok(())
+}
+
+/// Handshakes the subscribe socket, sends the `type:1` registration frame and
+/// waits for the gateway's `{"Ret":0,"Msg":"ok"}` ack before returning.
+fn ws_handshake_and_register<S: Read + Write + ?Sized>(
+    stream: &mut S,
+    host: &str,
+    path: &str,
+    guid: &str,
+    qimei36: &str,
+) -> Result<()> {
+    ws_handshake(stream, host, path)?;
+    ws_send_text(stream, &register_payload(guid, qimei36))?;
+    loop {
+        match ws_read_frame_io(stream)
+            .map_err(|err| Error::Network(format!("reading the subscribe ack failed: {err}")))?
+        {
+            WsFrame::Text(payload) | WsFrame::Binary(payload) => {
+                parse_subscribe_ack(&payload)?;
+                return Ok(());
+            }
+            WsFrame::Ping(payload) => ws_send_control(stream, 0x0a, &payload)?,
+            WsFrame::Pong(_) => {}
+            WsFrame::Close => {
+                return Err(Error::Protocol(
+                    "the subscribe connection closed before the ack".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+fn parse_subscribe_ack(payload: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(payload)
+        .map_err(|err| Error::Protocol(format!("the subscribe ack is not utf-8: {err}")))?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| {
+        Error::Protocol(format!(
+            "the subscribe ack is not JSON ({err}): {}",
+            text.chars().take(120).collect::<String>()
+        ))
+    })?;
+    let ret = value
+        .get("Ret")
+        .or_else(|| value.get("ret"))
+        .and_then(|value| value.as_i64());
+    match ret {
+        Some(0) => Ok(()),
+        Some(code) => {
+            let msg = value
+                .get("Msg")
+                .or_else(|| value.get("msg"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if msg.is_empty() {
+                Err(Error::Upstream(format!(
+                    "the subscribe gateway refused device registration (Ret={code})"
+                )))
+            } else {
+                Err(Error::Upstream(format!(
+                    "the subscribe gateway refused device registration (Ret={code}): {msg}"
+                )))
+            }
+        }
+        None => Err(Error::Protocol(format!(
+            "the subscribe ack has no Ret field: {}",
+            text.chars().take(120).collect::<String>()
+        ))),
+    }
 }
 
 fn read_ws_head<S: Read + ?Sized>(stream: &mut S) -> Result<String> {
@@ -715,12 +891,64 @@ fn sha1_sum(data: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-fn ws_send_text<S: Write + ?Sized>(stream: &mut S, payload: &str) -> Result<()> {
+fn ws_read_frame_io<S: Read + ?Sized>(stream: &mut S) -> std::io::Result<WsFrame> {
+    use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header)?;
+    let opcode = header[0] & 0x0f;
+    let masked = header[1] & 0x80 != 0;
+    let mut length = usize::from(header[1] & 0x7f);
+    if length == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext)?;
+        length = usize::from(u16::from_be_bytes(ext));
+    } else if length == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext)?;
+        length = usize::try_from(u64::from_be_bytes(ext))
+            .map_err(|_| IoError::new(IoErrorKind::InvalidData, "websocket frame too large"))?;
+    }
+    if length > 1024 * 1024 {
+        return Err(IoError::new(
+            IoErrorKind::InvalidData,
+            "websocket frame too large",
+        ));
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask)?;
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload)?;
+    if masked {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    match opcode {
+        0x01 => Ok(WsFrame::Text(payload)),
+        0x02 => Ok(WsFrame::Binary(payload)),
+        0x08 => Ok(WsFrame::Close),
+        0x09 => Ok(WsFrame::Ping(payload)),
+        0x0a => Ok(WsFrame::Pong(payload)),
+        other => Err(IoError::new(
+            IoErrorKind::InvalidData,
+            format!("unsupported websocket opcode {other}"),
+        )),
+    }
+}
+
+fn ws_send_frame_io<S: Write + ?Sized>(
+    stream: &mut S,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
     use rand::RngCore as _;
     let mut mask = [0u8; 4];
     rand::rngs::OsRng.fill_bytes(&mut mask);
 
-    let mut frame = vec![0x81u8];
+    let mut frame = vec![0x80 | (opcode & 0x0f)];
     let length = payload.len();
     if length <= 125 {
         frame.push(0x80 | length as u8);
@@ -732,15 +960,161 @@ fn ws_send_text<S: Write + ?Sized>(stream: &mut S, payload: &str) -> Result<()> 
         frame.extend_from_slice(&(length as u64).to_be_bytes());
     }
     frame.extend_from_slice(&mask);
-    let mut body = payload.as_bytes().to_vec();
+    let mut body = payload.to_vec();
     for (index, byte) in body.iter_mut().enumerate() {
         *byte ^= mask[index % 4];
     }
     frame.extend_from_slice(&body);
-    stream
-        .write_all(&frame)
-        .and_then(|_| stream.flush())
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
+fn ws_send_text<S: Write + ?Sized>(stream: &mut S, payload: &str) -> Result<()> {
+    ws_send_frame_io(stream, 0x01, payload.as_bytes())
         .map_err(|err| Error::Network(format!("sending the subscribe frame failed: {err}")))
+}
+
+fn ws_send_control<S: Write + ?Sized>(stream: &mut S, opcode: u8, payload: &[u8]) -> Result<()> {
+    ws_send_frame_io(stream, opcode, payload)
+        .map_err(|err| Error::Network(format!("sending the subscribe control frame failed: {err}")))
+}
+
+fn is_read_timeout(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        || matches!(err.raw_os_error(), Some(10035) | Some(10060))
+        || err.to_string().to_ascii_lowercase().contains("timed out")
+}
+
+// ------------------------------------------------------------ live connection
+
+/// Owns one persistent subscribe connection and its background reader.
+struct ActiveSubscribe {
+    stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ActiveSubscribe {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn close(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ActiveSubscribe {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+type SubscribeKey = (String, String);
+
+fn subscribe_registry() -> &'static Mutex<HashMap<SubscribeKey, ActiveSubscribe>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<SubscribeKey, ActiveSubscribe>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_subscribe_with<F>(guid: &str, qimei36: &str, mut open: F) -> Result<()>
+where
+    F: FnMut(&str, &str) -> Result<ActiveSubscribe>,
+{
+    let guid = normalize_guid(guid)?;
+    let qimei36 = normalize_qimei36(qimei36);
+    if qimei36.is_empty() {
+        return Err(Error::Protocol(
+            "the appstore device qimei36 is missing or invalid".to_owned(),
+        ));
+    }
+    let key = (guid.clone(), qimei36.clone());
+    {
+        let mut registry = subscribe_registry()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if registry.get(&key).is_some_and(ActiveSubscribe::is_alive) {
+            return Ok(());
+        }
+        if let Some(mut dead) = registry.remove(&key) {
+            dead.close();
+        }
+    }
+
+    let mut conn = open(&guid, &qimei36)?;
+    let mut registry = subscribe_registry()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if registry.get(&key).is_some_and(ActiveSubscribe::is_alive) {
+        drop(registry);
+        conn.close();
+        return Ok(());
+    }
+    if let Some(mut dead) = registry.remove(&key) {
+        dead.close();
+    }
+    registry.insert(key, conn);
+    Ok(())
+}
+
+fn open_subscribe_connection(guid: &str, qimei36: &str) -> Result<ActiveSubscribe> {
+    let stream = dial_subscribe(SUBSCRIBE_HOST, SUBSCRIBE_PORT, REGISTER_TIMEOUT)?;
+    let mut tls = tls_connect(stream, SUBSCRIBE_HOST)?;
+    ws_handshake_and_register(&mut *tls, SUBSCRIBE_HOST, SUBSCRIBE_PATH, guid, qimei36)?;
+    tls.configure(SUBSCRIBE_READ_TICK, REGISTER_TIMEOUT);
+    Ok(start_active(tls))
+}
+
+fn start_active(stream: Box<dyn ReadWrite>) -> ActiveSubscribe {
+    let stop = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(AtomicBool::new(true));
+    let reader_stop = stop.clone();
+    let reader_alive = alive.clone();
+    let thread = thread::spawn(move || subscribe_reader_loop(stream, reader_stop, reader_alive));
+    ActiveSubscribe {
+        stop,
+        alive,
+        thread: Some(thread),
+    }
+}
+
+fn subscribe_reader_loop(
+    mut stream: Box<dyn ReadWrite>,
+    stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut last_ping = Instant::now();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match ws_read_frame_io(&mut *stream) {
+            Ok(WsFrame::Ping(payload)) => {
+                if ws_send_frame_io(&mut *stream, 0x0a, &payload).is_err() {
+                    break;
+                }
+            }
+            Ok(WsFrame::Pong(_)) => {}
+            Ok(WsFrame::Close) => break,
+            Ok(WsFrame::Text(_)) | Ok(WsFrame::Binary(_)) => {}
+            Err(err) if is_read_timeout(&err) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if last_ping.elapsed() >= SUBSCRIBE_PING_INTERVAL {
+                    if ws_send_frame_io(&mut *stream, 0x09, b"").is_err() {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    alive.store(false, Ordering::SeqCst);
 }
 
 /// Draws the qimei36 used when an identity has no valid bound value.
@@ -752,6 +1126,43 @@ pub(crate) fn fresh_qimei36() -> String {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn write_server_frame(stream: &mut impl Write, opcode: u8, payload: &[u8]) {
+        let mut frame = vec![0x80 | (opcode & 0x0f)];
+        let length = payload.len();
+        if length <= 125 {
+            frame.push(length as u8);
+        } else if length <= 0xffff {
+            frame.push(126);
+            frame.extend_from_slice(&(length as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn accept_subscribe_handshake(stream: &mut TcpStream) -> String {
+        let head = read_http_head(stream).unwrap();
+        let key = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.eq_ignore_ascii_case("sec-websocket-key")).then(|| value.trim().to_owned())
+            })
+            .unwrap();
+        let accept = base64::engine::general_purpose::STANDARD
+            .encode(sha1_sum(format!("{key}{WEBSOCKET_GUID}").as_bytes()));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        head
+    }
 
     #[test]
     fn guids_are_uuid_v4_and_normalised_like_the_reference() {
@@ -788,12 +1199,22 @@ mod tests {
     }
 
     #[test]
-    fn the_register_payload_matches_the_reference_json() {
+    fn the_register_payload_has_guid_type_one_and_qimei36() {
         let guid = "3fe3a92a0f5c32debd8dc2f8df1c2192";
+        let qimei = "40c13e04ccc4ffd286e095a9300015718618";
         assert_eq!(
-            register_payload(guid),
-            "{\"guid\":\"3fe3a92a0f5c32debd8dc2f8df1c2192\",\"type\":2}"
+            register_payload(guid, qimei),
+            "{\"guid\":\"3fe3a92a0f5c32debd8dc2f8df1c2192\",\"type\":1,\"qimei36\":\"40c13e04ccc4ffd286e095a9300015718618\"}"
         );
+    }
+
+    #[test]
+    fn subscribe_acks_are_validated() {
+        assert!(parse_subscribe_ack(br#"{"Ret":0,"Msg":"ok"}"#).is_ok());
+        let refused = parse_subscribe_ack(br#"{"Ret":1,"Msg":"bad"}"#).unwrap_err();
+        assert!(refused.to_string().contains("Ret=1"), "{refused}");
+        assert!(parse_subscribe_ack(br#"{"Msg":"ok"}"#).is_err());
+        assert!(parse_subscribe_ack(b"not-json").is_err());
     }
 
     #[test]
@@ -802,9 +1223,11 @@ mod tests {
 
         let bound = "3FE3A92A-0F5C-32DE-BD8D-C2F8DF1C2192";
         let qimei = "40C13E04CCC4FFD286E095A9300015718618";
-        let calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
-        let mut register = |guid: &str| {
-            calls.borrow_mut().push(guid.to_owned());
+        let calls: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+        let mut register = |guid: &str, qimei36: &str| {
+            calls
+                .borrow_mut()
+                .push((guid.to_owned(), qimei36.to_owned()));
             Ok(())
         };
 
@@ -820,9 +1243,11 @@ mod tests {
         assert_eq!(reused.guid, bound.to_ascii_lowercase().replace('-', ""));
         assert_eq!(reused.qimei36, qimei.to_ascii_lowercase());
         assert_eq!(calls.borrow().len(), 1);
-        assert_eq!(calls.borrow()[0], reused.guid);
+        assert_eq!(calls.borrow()[0].0, reused.guid);
+        assert_eq!(calls.borrow()[0].1, reused.qimei36);
 
-        // Bound identity that is not registered again does not ping.
+        // Bound identity that is not registered again does not ping; a missing
+        // qimei36 gets a fresh one because the registration frame needs it.
         calls.borrow_mut().clear();
         let reused = resolve_device_with(
             Some(&ClientIdentity {
@@ -834,7 +1259,7 @@ mod tests {
         )
         .unwrap();
         assert!(calls.borrow().is_empty());
-        assert_eq!(reused.qimei36, "");
+        assert_eq!(reused.qimei36.len(), 36);
 
         // Invalid bound guid is refused before any network activity.
         calls.borrow_mut().clear();
@@ -853,10 +1278,10 @@ mod tests {
     #[test]
     fn minting_retries_once_with_a_new_guid_after_a_failure() {
         let mut attempts = 0usize;
-        let mut seen: Vec<String> = Vec::new();
-        let mut register = |guid: &str| {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut register = |guid: &str, qimei36: &str| {
             attempts += 1;
-            seen.push(guid.to_owned());
+            seen.push((guid.to_owned(), qimei36.to_owned()));
             if attempts == 1 {
                 Err(Error::Network("boom".to_owned()))
             } else {
@@ -865,64 +1290,47 @@ mod tests {
         };
         let device = resolve_device_with(None, true, &mut register).unwrap();
         assert_eq!(seen.len(), 2);
-        assert_ne!(seen[0], seen[1]);
-        assert_eq!(device.guid, seen[1]);
-        assert_eq!(device.qimei36, "");
+        assert_ne!(seen[0].0, seen[1].0);
+        assert_eq!(device.guid, seen[1].0);
+        assert_eq!(device.qimei36, seen[1].1);
+        assert_eq!(device.qimei36.len(), 36);
 
-        let mut always_fail = |_: &str| Err(Error::Network("refused".to_owned()));
+        let mut always_fail = |_: &str, _: &str| Err(Error::Network("refused".to_owned()));
         assert!(resolve_device_with(None, true, &mut always_fail).is_err());
     }
 
     #[test]
-    fn the_subscribe_handshake_sends_the_masked_register_frame() {
-        use std::io::Read as _;
-        use std::sync::mpsc;
-
+    fn the_subscribe_handshake_sends_type_one_and_waits_for_the_ack() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let (sender, receiver) = mpsc::channel::<(String, String)>();
+        let (sender, receiver) = mpsc::channel::<(String, Option<WsFrame>)>();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let head = read_http_head(&mut stream).unwrap();
-            let key = head
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    (name.eq_ignore_ascii_case("sec-websocket-key"))
-                        .then(|| value.trim().to_owned())
-                })
-                .unwrap();
-            let accept = base64::engine::general_purpose::STANDARD
-                .encode(sha1_sum(format!("{key}{WEBSOCKET_GUID}").as_bytes()));
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            stream.flush().unwrap();
-
-            let mut header = [0u8; 2];
-            stream.read_exact(&mut header).unwrap();
-            assert_eq!(header[0], 0x81, "text frame");
-            assert_ne!(header[1] & 0x80, 0, "client frame must be masked");
-            let length = usize::from(header[1] & 0x7f);
-            let mut mask = [0u8; 4];
-            stream.read_exact(&mut mask).unwrap();
-            let mut body = vec![0u8; length];
-            stream.read_exact(&mut body).unwrap();
-            for (index, byte) in body.iter_mut().enumerate() {
-                *byte ^= mask[index % 4];
-            }
-            let _ = sender.send((head, String::from_utf8(body).unwrap()));
+            let head = accept_subscribe_handshake(&mut stream);
+            let frame = ws_read_frame_io(&mut stream).unwrap();
+            let payload = match &frame {
+                WsFrame::Text(payload) => Some(String::from_utf8(payload.clone()).unwrap()),
+                _ => None,
+            };
+            write_server_frame(&mut stream, 0x01, br#"{"Ret":0,"Msg":"ok"}"#);
+            let _ = sender.send((
+                head,
+                Some(WsFrame::Text(
+                    payload.clone().unwrap_or_default().into_bytes(),
+                )),
+            ));
         });
 
         let guid = "3fe3a92a0f5c32debd8dc2f8df1c2192";
+        let qimei = "40c13e04ccc4ffd286e095a9300015718618";
         let mut client = TcpStream::connect(address).unwrap();
-        ws_handshake_and_send(
+        ws_handshake_and_register(
             &mut client,
             "yybadaccessuse.3g.qq.com",
             SUBSCRIBE_PATH,
-            &register_payload(guid),
+            guid,
+            qimei,
         )
         .unwrap();
         let (head, payload) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -947,8 +1355,155 @@ mod tests {
         );
         assert_eq!(
             payload,
-            "{\"guid\":\"3fe3a92a0f5c32debd8dc2f8df1c2192\",\"type\":2}"
+            Some(WsFrame::Text(
+                br#"{"guid":"3fe3a92a0f5c32debd8dc2f8df1c2192","type":1,"qimei36":"40c13e04ccc4ffd286e095a9300015718618"}"#.to_vec()
+            ))
         );
+    }
+
+    #[test]
+    fn a_non_zero_ack_or_early_close_is_refused() {
+        for (reply, expected) in [
+            (Some((0x01, br#"{"Ret":2,"Msg":"nope"}"#.to_vec())), "Ret=2"),
+            (Some((0x08, Vec::new())), "closed before the ack"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = accept_subscribe_handshake(&mut stream);
+                let _ = ws_read_frame_io(&mut stream);
+                if let Some((opcode, payload)) = reply {
+                    write_server_frame(&mut stream, opcode, &payload);
+                }
+            });
+            let mut client = TcpStream::connect(address).unwrap();
+            let result = ws_handshake_and_register(
+                &mut client,
+                "yybadaccessuse.3g.qq.com",
+                SUBSCRIBE_PATH,
+                "3fe3a92a0f5c32debd8dc2f8df1c2192",
+                "40c13e04ccc4ffd286e095a9300015718618",
+            );
+            let _ = server.join();
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_persistent_reader_answers_pings_and_tracks_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel::<TcpStream>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = accept_subscribe_handshake(&mut stream);
+            let frame = ws_read_frame_io(&mut stream).unwrap();
+            assert!(matches!(frame, WsFrame::Text(_)));
+            write_server_frame(&mut stream, 0x01, br#"{"Ret":0,"Msg":"ok"}"#);
+
+            // Server-initiated ping must be answered with a masked pong.
+            write_server_frame(&mut stream, 0x09, b"hello");
+            let pong = ws_read_frame_io(&mut stream).unwrap();
+            assert_eq!(pong, WsFrame::Pong(b"hello".to_vec()));
+            let peer = stream.try_clone().unwrap();
+            let _ = sender.send(peer);
+            // Wait for the client to close the persistent connection.
+            let mut byte = [0u8; 1];
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => {}
+                Ok(_) => panic!("the client connection should be closed"),
+            }
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        ws_handshake_and_register(
+            &mut client,
+            "yybadaccessuse.3g.qq.com",
+            SUBSCRIBE_PATH,
+            "3fe3a92a0f5c32debd8dc2f8df1c2192",
+            "40c13e04ccc4ffd286e095a9300015718618",
+        )
+        .unwrap();
+        client.configure(SUBSCRIBE_READ_TICK, REGISTER_TIMEOUT);
+        let mut active = start_active(Box::new(client));
+        let server_peer = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(active.is_alive());
+        active.close();
+        assert!(!active.is_alive());
+        let _ = server_peer.shutdown(Shutdown::Both);
+        server.join().unwrap();
+    }
+
+    fn dummy_active(close_immediately: bool) -> ActiveSubscribe {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            if close_immediately {
+                drop(stream);
+                return;
+            }
+            let mut stream = stream;
+            let mut buffer = [0u8; 64];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let client = TcpStream::connect(address).unwrap();
+        client.configure(SUBSCRIBE_READ_TICK, REGISTER_TIMEOUT);
+        start_active(Box::new(client))
+    }
+
+    #[test]
+    fn ensure_subscribe_reuses_live_connections_and_replaces_dead_ones() {
+        use std::cell::Cell;
+
+        let guid = "3fe3a92a0f5c32debd8dc2f8df1c2192";
+        let qimei = "40c13e04ccc4ffd286e095a9300015718618";
+        let opens = Cell::new(0usize);
+        let mut open = |_: &str, _: &str| {
+            opens.set(opens.get() + 1);
+            Ok(dummy_active(false))
+        };
+        ensure_subscribe_with(guid, qimei, &mut open).unwrap();
+        ensure_subscribe_with(guid, qimei, &mut open).unwrap();
+        assert_eq!(opens.get(), 1, "a live connection is reused");
+        release_subscribe(guid, qimei);
+        ensure_subscribe_with(guid, qimei, &mut open).unwrap();
+        assert_eq!(opens.get(), 2, "release allows a fresh connection");
+
+        let dead_opens = Cell::new(0usize);
+        let mut open_dead = |_: &str, _: &str| {
+            dead_opens.set(dead_opens.get() + 1);
+            Ok(dummy_active(true))
+        };
+        let dead_guid = "1fe3a92a0f5c32debd8dc2f8df1c2192";
+        ensure_subscribe_with(dead_guid, qimei, &mut open_dead).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dead_opens.get() == 1 && Instant::now() < deadline {
+            {
+                let registry = subscribe_registry()
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let alive = registry
+                    .get(&(dead_guid.to_owned(), qimei.to_owned()))
+                    .is_some_and(ActiveSubscribe::is_alive);
+                if !alive {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ensure_subscribe_with(dead_guid, qimei, &mut open_dead).unwrap();
+        assert_eq!(dead_opens.get(), 2, "a dead connection is replaced");
+        release_subscribe(dead_guid, qimei);
+        release_subscribe(guid, qimei);
     }
 
     #[test]
@@ -977,11 +1532,12 @@ mod tests {
                 let _ = stream.flush();
             });
             let mut client = TcpStream::connect(address).unwrap();
-            let result = ws_handshake_and_send(
+            let result = ws_handshake_and_register(
                 &mut client,
                 "yybadaccessuse.3g.qq.com",
                 SUBSCRIBE_PATH,
-                "{}",
+                "3fe3a92a0f5c32debd8dc2f8df1c2192",
+                "40c13e04ccc4ffd286e095a9300015718618",
             );
             let _ = server.join();
             assert!(result.is_err(), "status {status_line:?} must be refused");
