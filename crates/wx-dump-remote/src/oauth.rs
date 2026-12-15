@@ -233,10 +233,25 @@ pub fn begin_with_device(
         };
     let url = channel::qr_url(spec, &state);
 
-    let body = get_with_user_agent(&url, Duration::from_secs(20), channel::qr_user_agent(spec))?;
+    let body =
+        match get_with_user_agent(&url, Duration::from_secs(20), channel::qr_user_agent(spec)) {
+            Ok(body) => body,
+            Err(err) => {
+                if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
+                    crate::appstore_device::release_subscribe(&identity.guid, &identity.qimei36);
+                }
+                return Err(err);
+            }
+        };
     let html = String::from_utf8_lossy(&body);
-    let uuid = parse_uuid(&html)
-        .ok_or_else(|| Error::Protocol("the QR page did not contain a login uuid".to_owned()))?;
+    let Some(uuid) = parse_uuid(&html) else {
+        if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
+            crate::appstore_device::release_subscribe(&identity.guid, &identity.qimei36);
+        }
+        return Err(Error::Protocol(
+            "the QR page did not contain a login uuid".to_owned(),
+        ));
+    };
 
     Ok(LoginSession {
         session_id: uuid.clone(),
@@ -296,6 +311,47 @@ pub fn poll(session: &LoginSession) -> Result<LoginStatus> {
         402 => Ok(LoginStatus::Expired),
         403 => Ok(LoginStatus::Cancelled),
         other => Err(Error::Protocol(format!("unknown scan state {other}"))),
+    }
+}
+
+/// Device identity persisted on an App Store login session.
+fn appstore_session_device(session: &LoginSession) -> Option<(String, String)> {
+    if !matches!(session.product, Channel::Appstore) {
+        return None;
+    }
+    let guid = if session.identity.guid.trim().is_empty() {
+        session.state.trim().to_owned()
+    } else {
+        session.identity.guid.trim().to_owned()
+    };
+    let qimei36 = session.identity.qimei36.trim().to_owned();
+    if guid.is_empty() || qimei36.is_empty() {
+        return None;
+    }
+    Some((guid, qimei36))
+}
+
+/// Ensures the persistent subscribe connection for an App Store login is online.
+///
+/// The gateway refuses `/pc_yyb/pcyyb_oauth` with HTTP 403 unless the
+/// connection registered with the same `guid` is still open, so pollers call
+/// this before polling and again right before the hand-back.
+pub(crate) fn ensure_session_subscribe(session: &LoginSession) -> Result<()> {
+    if !matches!(session.product, Channel::Appstore) {
+        return Ok(());
+    }
+    let Some((guid, qimei36)) = appstore_session_device(session) else {
+        return Err(Error::Protocol(
+            "the pending login has no appstore device identity; start a new QR login".to_owned(),
+        ));
+    };
+    crate::appstore_device::ensure_subscribe_retry(&guid, &qimei36)
+}
+
+/// Closes the subscribe connection once a login is finished or abandoned.
+pub(crate) fn release_session_subscribe(session: &LoginSession) {
+    if let Some((guid, qimei36)) = appstore_session_device(session) {
+        crate::appstore_device::release_subscribe(&guid, &qimei36);
     }
 }
 
@@ -561,6 +617,34 @@ mod tests {
     fn query_values_keep_the_characters_the_service_expects() {
         assert_eq!(percent_encode("https://a/b?c=d,e"), "https://a/b?c=d,e");
         assert_eq!(percent_encode("a b"), "a%20b");
+    }
+
+    #[test]
+    fn appstore_sessions_expose_the_device_identity_for_subscribe() {
+        let identity = ClientIdentity {
+            guid: "3fe3a92a0f5c32debd8dc2f8df1c2192".to_owned(),
+            qimei36: "40c13e04ccc4ffd286e095a9300015718618".to_owned(),
+        };
+        let appstore = LoginSession {
+            session_id: "x".to_owned(),
+            login_id: None,
+            qr_url: String::new(),
+            state: identity.guid.clone(),
+            product: Channel::Appstore,
+            client_guid: String::new(),
+            identity: identity.clone(),
+            started_at: now(),
+            expires_in: QR_LIFETIME,
+        };
+        assert_eq!(
+            appstore_session_device(&appstore),
+            Some((identity.guid.clone(), identity.qimei36.clone()))
+        );
+        let pcmgr = LoginSession {
+            product: Channel::Pcmgr,
+            ..appstore
+        };
+        assert_eq!(appstore_session_device(&pcmgr), None);
     }
 
     /// Hits the real QR endpoint. Run with `cargo test -p wx-dump-remote -- --ignored`.

@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -1125,7 +1125,7 @@ pub(crate) fn fresh_qimei36() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
     use std::sync::mpsc;
 
     fn write_server_frame(stream: &mut impl Write, opcode: u8, payload: &[u8]) {
@@ -1542,6 +1542,42 @@ mod tests {
             let _ = server.join();
             assert!(result.is_err(), "status {status_line:?} must be refused");
         }
+    }
+
+    #[test]
+    #[ignore = "requires network access"]
+    fn a_live_subscribe_connection_keeps_the_callback_open_and_reconnects() {
+        let identity = resolve_device(None, true).expect("register appstore device");
+        // Keep the connection idle for a moment: the background reader must not
+        // mistake its own read timeout for a closed connection.
+        std::thread::sleep(Duration::from_millis(1500));
+        let online = crate::ual::exchange_code("FAKECODE", &identity.guid, &identity)
+            .expect_err("a fake code cannot log in")
+            .to_string();
+        assert!(
+            !online.contains("oauth callback 403"),
+            "online subscribe must allow the callback through: {online}"
+        );
+
+        release_subscribe(&identity.guid, &identity.qimei36);
+        let offline = crate::ual::exchange_code("FAKECODE", &identity.guid, &identity)
+            .expect_err("a fake code cannot log in")
+            .to_string();
+        assert!(
+            offline.contains("oauth callback 403"),
+            "a closed subscribe must be refused with 403: {offline}"
+        );
+
+        ensure_subscribe_retry(&identity.guid, &identity.qimei36)
+            .expect("reopen the same device guid");
+        let reopened = crate::ual::exchange_code("FAKECODE", &identity.guid, &identity)
+            .expect_err("a fake code cannot log in")
+            .to_string();
+        assert!(
+            !reopened.contains("oauth callback 403"),
+            "reopened subscribe must allow the callback through: {reopened}"
+        );
+        release_subscribe(&identity.guid, &identity.qimei36);
     }
 
     #[test]

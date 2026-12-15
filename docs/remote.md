@@ -37,13 +37,23 @@ desktop client identity for the whole attempt:
 | `redirect_uri` | `https://yybadaccess.3g.qq.com/pc_yyb/pcyyb_oauth?login_type=WX` (sent percent-encoded) |
 | `fast_login` / `self_redirect` | `1` / `true` |
 
-A new device `guid` is announced to the access gateway before the QR page is fetched:
-one masked WebSocket text frame `{"guid":"<guid>","type":2}` on
-`wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe` (retried once, 300 ms apart, with the
-login's proxy settings). The hand-back is a GET to
+Before the QR page is fetched, the device is registered on a persistent WebSocket over
+TLS: `wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe` (retried once, 300 ms apart, with
+the login's proxy settings). The client sends one masked text frame
+`{"guid":"<guid>","type":1,"qimei36":"<qimei36>"}`, waits for the gateway's
+`{"Ret":0,"Msg":"ok"}` ack, and keeps the connection open — the gateway answers pings
+and a background reader replies to server pings and owns the socket for the whole login.
+
+The hand-back is a GET to
 `/pc_yyb/pcyyb_oauth?code=…&login_type=WX&state=<guid>` with the desktop `YYBAppClient`
 user agent, `Referer: https://open.weixin.qq.com/` and only the `guid` / `qimei36`
-cookies. Credentials arrive as `Set-Cookie` during the redirect chain and are collected
+cookies. The gateway refuses the hand-back with HTTP 403 unless the subscribe connection
+registered with that same `guid` is still online (it flips back within ~50 ms of the
+connection closing), so the poller keeps the connection alive and reconnects the same
+`guid` before exchanging an authorized code — this also covers a resumed pending login
+polled by a different process after the issuing process exited. The connection is closed
+when the login succeeds, fails, expires or is cancelled. Credentials arrive as
+`Set-Cookie` during the redirect chain and are collected
 across every hop; `openid` and `accesstoken` are required, `expires_in` defaults to 7200
 seconds. The device identity is persisted on the account credentials as `device_guid`
 and `device_qimei36` so a later re-authorisation can reuse it.

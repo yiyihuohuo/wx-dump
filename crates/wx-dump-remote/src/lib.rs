@@ -211,11 +211,15 @@ impl Remote {
         let now = store::now();
         for pending in self.store.pending()? {
             if pending.started_at + pending.expires_in as i64 + 60 < now {
+                oauth::release_session_subscribe(&pending);
                 self.store.forget_pending(&pending.session_id);
             }
         }
         let session = oauth::begin_with(channel, Some("default"))?;
-        self.store.remember_pending(&session)?;
+        if let Err(err) = self.store.remember_pending(&session) {
+            oauth::release_session_subscribe(&session);
+            return Err(err);
+        }
         Ok(session)
     }
 
@@ -243,11 +247,24 @@ impl Remote {
     /// The exchange (tokens, login buffer, ManualAuth) runs once here, so a caller that sees
     /// `Authorized` can immediately read the account and find the new session.
     pub fn poll(&self, session: &LoginSession) -> Result<LoginStatus> {
+        // The App Store gateway accepts the hand-back only while a subscribe
+        // connection registered to this device guid is online. Reconnect here
+        // as well, because a resumed pending login may be polled by a new
+        // process after the issuing process exited.
+        oauth::ensure_session_subscribe(session)?;
         let status = oauth::poll(session)?;
         if let LoginStatus::Authorized { code, .. } = &status {
+            // Close the race between the long poll returning and the hand-back:
+            // re-check/reconnect right before exchanging the code, and keep the
+            // connection open until the exchange finishes.
+            let result = match oauth::ensure_session_subscribe(session) {
+                Ok(()) => self.finalize_login(session, code),
+                Err(err) => Err(err),
+            };
+            oauth::release_session_subscribe(session);
             // The scan is spent either way; swallowing the failure would show "logged in"
             // while the stored account stays the old one.
-            if let Err(err) = self.finalize_login(session, code) {
+            if let Err(err) = result {
                 self.store.forget_pending(&session.session_id);
                 return Err(Error::Upstream(format!(
                     "login confirmed, but exchanging it failed: {err}"
@@ -256,6 +273,7 @@ impl Remote {
             self.store.forget_pending(&session.session_id);
         }
         if matches!(status, LoginStatus::Expired | LoginStatus::Cancelled) {
+            oauth::release_session_subscribe(session);
             self.store.forget_pending(&session.session_id);
         }
         Ok(status)
