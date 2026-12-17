@@ -28,7 +28,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod account;
+pub(crate) mod appstore_attribute;
 pub(crate) mod appstore_device;
+pub(crate) mod appstore_subscription;
+pub(crate) mod syzs_attribute;
 pub mod challenge;
 pub mod channel;
 pub mod error;
@@ -211,13 +214,11 @@ impl Remote {
         let now = store::now();
         for pending in self.store.pending()? {
             if pending.started_at + pending.expires_in as i64 + 60 < now {
-                oauth::release_session_subscribe(&pending);
                 self.store.forget_pending(&pending.session_id);
             }
         }
         let session = oauth::begin_with(channel, Some("default"))?;
         if let Err(err) = self.store.remember_pending(&session) {
-            oauth::release_session_subscribe(&session);
             return Err(err);
         }
         Ok(session)
@@ -261,7 +262,6 @@ impl Remote {
                 Ok(()) => self.finalize_login(session, code),
                 Err(err) => Err(err),
             };
-            oauth::release_session_subscribe(session);
             // The scan is spent either way; swallowing the failure would show "logged in"
             // while the stored account stays the old one.
             if let Err(err) = result {
@@ -273,7 +273,6 @@ impl Remote {
             self.store.forget_pending(&session.session_id);
         }
         if matches!(status, LoginStatus::Expired | LoginStatus::Cancelled) {
-            oauth::release_session_subscribe(session);
             self.store.forget_pending(&session.session_id);
         }
         Ok(status)

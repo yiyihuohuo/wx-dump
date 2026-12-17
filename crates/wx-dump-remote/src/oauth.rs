@@ -79,7 +79,6 @@ impl ClientIdentity {
     /// Sessions written before the identity existed only have a `state`; that
     /// value is the guid the service expects, so it is reused verbatim.
     pub(crate) fn resolved(&self, state: &str) -> Self {
-        let fallback = Self::generate();
         Self {
             guid: if self.guid.is_empty() {
                 state.to_owned()
@@ -87,7 +86,7 @@ impl ClientIdentity {
                 self.guid.clone()
             },
             qimei36: if self.qimei36.is_empty() {
-                fallback.qimei36
+                crate::appstore_device::real_appstore_qimei36()
             } else {
                 self.qimei36.clone()
             },
@@ -222,10 +221,7 @@ pub fn begin_with_device(
     let spec = channel::spec(channel);
     let (state, client_guid, identity) =
         if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
-            let mut identity = crate::appstore_device::resolve_device(bound, true)?;
-            if identity.qimei36.is_empty() {
-                identity.qimei36 = crate::appstore_device::fresh_qimei36();
-            }
+            let identity = crate::appstore_device::resolve_device(bound, true)?;
             let guid = identity.guid.clone();
             (guid.clone(), guid, identity)
         } else {
@@ -236,18 +232,10 @@ pub fn begin_with_device(
     let body =
         match get_with_user_agent(&url, Duration::from_secs(20), channel::qr_user_agent(spec)) {
             Ok(body) => body,
-            Err(err) => {
-                if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
-                    crate::appstore_device::release_subscribe(&identity.guid, &identity.qimei36);
-                }
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         };
     let html = String::from_utf8_lossy(&body);
     let Some(uuid) = parse_uuid(&html) else {
-        if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
-            crate::appstore_device::release_subscribe(&identity.guid, &identity.qimei36);
-        }
         return Err(Error::Protocol(
             "the QR page did not contain a login uuid".to_owned(),
         ));
@@ -324,7 +312,11 @@ fn appstore_session_device(session: &LoginSession) -> Option<(String, String)> {
     } else {
         session.identity.guid.trim().to_owned()
     };
-    let qimei36 = session.identity.qimei36.trim().to_owned();
+    let qimei36 = if session.identity.qimei36.trim().is_empty() {
+        crate::appstore_device::real_appstore_qimei36()
+    } else {
+        session.identity.qimei36.trim().to_owned()
+    };
     if guid.is_empty() || qimei36.is_empty() {
         return None;
     }
@@ -346,13 +338,6 @@ pub(crate) fn ensure_session_subscribe(session: &LoginSession) -> Result<()> {
         ));
     };
     crate::appstore_device::ensure_subscribe_retry(&guid, &qimei36)
-}
-
-/// Closes the subscribe connection once a login is finished or abandoned.
-pub(crate) fn release_session_subscribe(session: &LoginSession) {
-    if let Some((guid, qimei36)) = appstore_session_device(session) {
-        crate::appstore_device::release_subscribe(&guid, &qimei36);
-    }
 }
 
 // ---------------------------------------------------------------- internals

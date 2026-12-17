@@ -42,6 +42,10 @@ const LOGIN_BUFFER_BUSINESS: &str = "pc_yyb_auth";
 /// Lifetime assumed when the hand-back reports none (the App Store token's usual one).
 const FALLBACK_LIFETIME: i64 = 2 * 60 * 60;
 
+/// WebView user agent the official GameAssist client uses for OAuth pages,
+/// callbacks and the syzs subscribe handshake.
+pub(crate) const CEF_VIEW_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0 CefView/1.0 (Windows; en-us) SYZSAppClient/6.10.7110.578 Safari/537.36";
+
 /// Exchanges the confirmed scan into GameAssist credentials.
 pub(crate) fn exchange(code: &str, session: &LoginSession) -> Result<Credentials> {
     let agent = http::agent_no_redirects(Duration::from_secs(20))?;
