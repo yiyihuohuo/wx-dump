@@ -60,7 +60,7 @@ pub fn exchange_code(
     code: &str,
     state: &str,
     identity: &ClientIdentity,
-    session_cookies: &[(String, String)],
+    session_cookies: &[crate::cookiejar::Cookie],
 ) -> Result<Credentials> {
     let agent = agent_no_redirects(Duration::from_secs(20))?;
     exchange_code_with_cookies(code, state, identity, BASE_URL, agent, session_cookies)
@@ -68,6 +68,7 @@ pub fn exchange_code(
 
 /// Exchanges against an explicit base and agent; tests use a loopback server
 /// so the host proxy cannot interfere.
+#[cfg(test)]
 fn exchange_code_with(
     code: &str,
     state: &str,
@@ -78,40 +79,45 @@ fn exchange_code_with(
     exchange_code_with_cookies(code, state, identity, base, agent, &[])
 }
 
+/// Host the reference's `credentialsFromJar` reads a second time, after the
+/// callback URL itself.
+const CREDENTIAL_HOST_URL: &str = "https://yybadaccess.3g.qq.com/";
+
 fn exchange_code_with_cookies(
     code: &str,
     state: &str,
     identity: &ClientIdentity,
     base: &str,
     agent: ureq::Agent,
-    session_cookies: &[(String, String)],
+    session_cookies: &[crate::cookiejar::Cookie],
 ) -> Result<Credentials> {
-    let mut credentials = Credentials {
-        login_type: "WX".to_owned(),
-        ..Credentials::default()
-    };
     let identity = identity.resolved(state);
     let guid = identity.guid.clone();
     let device_cookies = identity.cookies();
-    // The reference adds the device cookies to the request and also sends
-    // whatever the shared session jar collected from the QR page and poll.
-    let mut jar: Vec<(String, String)> = session_cookies.to_vec();
-    let mut recorded_cookies: Vec<(String, String)> = Vec::new();
     let mut redirected = false;
-    let mut url = format!(
+    let callback_url = format!(
         "{base}{PATH_OAUTH}?code={}&login_type=WX&state={}",
         encode(code),
         encode(&guid)
     );
+    // The reference adds `guid` and `qimei36` to the request and keeps one
+    // jar across every redirect hop (`sess.HTTPClient.Jar`).
+    let mut cookies = crate::cookiejar::RequestCookies::new(
+        session_cookies.to_vec(),
+        device_cookies.clone(),
+        &callback_url,
+    );
+    let mut url = callback_url.clone();
 
     for _ in 0..10 {
-        let mut hop_cookies = device_cookies.clone();
-        hop_cookies.extend(jar.iter().cloned());
-        let request = agent
+        let mut request = agent
             .get(&url)
             .set("User-Agent", YYB_USER_AGENT)
-            .set("Referer", "https://open.weixin.qq.com/")
-            .set("Cookie", &cookie_jar(&hop_cookies));
+            .set("Referer", "https://open.weixin.qq.com/");
+        let header = cookies.header_for(&url);
+        if !header.is_empty() {
+            request = request.set("Cookie", &header);
+        }
         let response = match request.call() {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
@@ -127,57 +133,94 @@ fn exchange_code_with_cookies(
                 )));
             }
         };
-        for cookie in response.all("set-cookie") {
-            if let Some((name, value)) = split_cookie(cookie) {
-                absorb(&mut credentials, &name, &value);
-                recorded_cookies.push((name.clone(), value.clone()));
-                if has_cookie_domain(cookie) {
-                    set_cookie(&mut jar, name, value);
-                }
-            }
-        }
+        let set_cookies: Vec<String> = response
+            .all("set-cookie")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let hop_recorded = cookies.apply_response(&url, &set_cookies);
         let location = response.header("location").unwrap_or_default().to_owned();
         let _ = response.into_reader().read_to_end(&mut Vec::new());
         if location.is_empty() {
             break;
         }
         redirected = true;
-        url = if location.starts_with("http://") || location.starts_with("https://") {
-            location
-        } else {
-            format!("{base}{location}")
-        };
+        let next = crate::cookiejar::resolve_url(&url, &location);
+        cookies.on_redirect(&next, &hop_recorded);
+        url = next;
     }
 
-    // The jar is authoritative: some hops set the same cookie twice or on a redirect.
-    for (name, value) in &jar {
-        absorb(&mut credentials, name, value);
+    // `credentialsFromJar`: the callback URL's cookies, then the host URL's;
+    // later names overwrite earlier ones like the Go map assignment.
+    let mut values: Vec<(String, String)> = Vec::new();
+    for (name, value) in crate::cookiejar::cookies_for(&cookies.jar, &callback_url) {
+        set_jar_value(&mut values, name, value);
     }
-    for (name, value) in &recorded_cookies {
-        absorb(&mut credentials, name, value);
+    for (name, value) in crate::cookiejar::cookies_for(&cookies.jar, CREDENTIAL_HOST_URL) {
+        set_jar_value(&mut values, name, value);
     }
-    if credentials.open_id.is_empty() || credentials.access_token.is_empty() {
+    let value_of = |key: &str| {
+        values
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    let openid = value_of("openid");
+    let access_token = value_of("accesstoken");
+    if openid.is_empty() || access_token.is_empty() {
         return Err(Error::Upstream(
             "the OAuth callback did not set the required cookies".to_owned(),
         ));
     }
-    let expires_in = jar
-        .iter()
-        .find(|(name, _)| name == "expires_in")
-        .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+    let expires_in = value_of("expires_in")
+        .trim()
+        .parse::<i64>()
+        .ok()
         .filter(|value| *value > 0)
         .unwrap_or(7200);
-    credentials.expires_in = expires_in;
-    credentials.expires_at = crate::store::now() + expires_in;
-    credentials.login_type = normalize_login_type(&credentials.login_type);
+    let login_type = {
+        let raw = value_of("logintype");
+        if raw.is_empty() {
+            "WX".to_owned()
+        } else {
+            raw
+        }
+    };
+    let mut credentials = Credentials {
+        open_id: openid,
+        access_token,
+        refresh_token: value_of("refreshtoken"),
+        login_type,
+        expires_in,
+        expires_at: crate::store::now() + expires_in,
+        ..Credentials::default()
+    };
+    let nickname = value_of("nickname");
+    if !nickname.is_empty() {
+        credentials.extra.insert("nickname".to_owned(), nickname);
+    }
     credentials.device_guid = identity.guid.clone();
     credentials.device_qimei36 = identity.qimei36.clone();
     credentials.cookies = {
         let mut all = device_cookies;
-        all.extend(jar);
+        all.extend(
+            cookies
+                .jar
+                .iter()
+                .map(|cookie| (cookie.name.clone(), cookie.value.clone())),
+        );
         all
     };
     Ok(credentials)
+}
+
+fn set_jar_value(values: &mut Vec<(String, String)>, name: String, value: String) {
+    match values.iter_mut().find(|(known, _)| known == &name) {
+        Some(slot) => slot.1 = value,
+        None => values.push((name, value)),
+    }
 }
 
 /// A refused OAuth hand-back, kept separate from transport failures so callers
@@ -638,13 +681,6 @@ fn normalize_login_type(value: &str) -> String {
     }
 }
 
-fn has_cookie_domain(header: &str) -> bool {
-    header
-        .split(';')
-        .skip(1)
-        .any(|part| part.trim_start().to_ascii_lowercase().starts_with("domain="))
-}
-
 fn redact_credentials(message: &str, credentials: &Credentials) -> String {
     let mut out = message.to_owned();
     for secret in [
@@ -703,6 +739,7 @@ fn map_http_failure(context: &'static str) -> impl FnOnce(ureq::Error) -> Error 
 // ---------------------------------------------------------------- internals
 
 /// Renders a cookie jar as the single `Cookie` header the service expects.
+#[cfg(test)]
 pub(crate) fn cookie_jar(cookies: &[(String, String)]) -> String {
     cookies
         .iter()
@@ -712,6 +749,7 @@ pub(crate) fn cookie_jar(cookies: &[(String, String)]) -> String {
 }
 
 /// Applies one `Set-Cookie` pair to a jar, replacing a known name in place.
+#[cfg(test)]
 pub(crate) fn set_cookie(jar: &mut Vec<(String, String)>, name: String, value: String) {
     match jar.iter_mut().find(|(known, _)| known == &name) {
         Some(slot) => slot.1 = value,
@@ -743,12 +781,14 @@ pub(crate) fn sign_with_key(body: &str, key: &str) -> (String, String, String) {
 }
 
 /// Pulls `name=value` out of a `Set-Cookie` header, dropping attributes.
+#[cfg(test)]
 pub(crate) fn split_cookie(header: &str) -> Option<(String, String)> {
     let pair = header.split(';').next()?.trim();
     let (name, value) = pair.split_once('=')?;
     Some((name.trim().to_owned(), value.trim().to_owned()))
 }
 
+#[cfg(test)]
 fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
     match name {
         "accesstoken" => credentials.access_token = value.to_owned(),
@@ -1313,7 +1353,12 @@ mod tests {
         let (base, seen, handle) = serve(vec![response]);
         let identity = test_identity();
         let agent = crate::oauth::agent_no_redirects_direct(Duration::from_secs(5)).unwrap();
-        let jar = vec![("uuid".to_owned(), "QR-SESSION".to_owned())];
+        let mut jar = Vec::new();
+        crate::cookiejar::set_cookies(
+            &mut jar,
+            &format!("{base}/"),
+            &["uuid=QR-SESSION; Path=/".to_owned()],
+        );
         let credentials = exchange_code_with_cookies(
             "CODE",
             &identity.guid,

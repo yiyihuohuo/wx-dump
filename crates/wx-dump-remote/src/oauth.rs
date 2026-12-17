@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::channel::{self, Channel};
+use crate::cookiejar::{self, Cookie};
 use crate::error::{Error, Result};
 use crate::store::now;
 
@@ -153,7 +154,7 @@ pub struct LoginSession {
     /// callback). Several channels need those cookies on the hand-back, so the
     /// jar travels with a resumable pending session.
     #[serde(default)]
-    pub cookies: Vec<(String, String)>,
+    pub cookies: Vec<Cookie>,
     /// Unix seconds when the QR was issued.
     pub started_at: i64,
     /// Validity window, in seconds.
@@ -272,9 +273,10 @@ pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
 /// Downloads every QR bitmap with the session's cookie jar.
 pub fn image_with_cookies(
     qr_url: &str,
-    cookies: &[(String, String)],
-) -> Result<(Vec<u8>, Vec<(String, String)>)> {
-    let (bytes, jar) = fetch_with_jar(qr_url, Duration::from_secs(20), crate::http::USER_AGENT, cookies)?;
+    cookies: &[Cookie],
+) -> Result<(Vec<u8>, Vec<Cookie>)> {
+    // Reference `FetchQRCodeImage` sends no User-Agent, so Go's default is used.
+    let (bytes, jar) = fetch_with_jar(qr_url, Duration::from_secs(20), "Go-http-client/1.1", cookies)?;
     let looks_like_image = bytes.starts_with(b"\x89PNG")
         || bytes.starts_with(&[0xff, 0xd8])
         || bytes.starts_with(b"GIF8");
@@ -294,7 +296,7 @@ pub fn image(qr_url: &str) -> Result<Vec<u8>> {
 /// The endpoint may block for up to ~25 seconds.
 pub fn poll_with_cookies(
     session: &LoginSession,
-    cookies: &mut Vec<(String, String)>,
+    cookies: &mut Vec<Cookie>,
 ) -> Result<LoginStatus> {
     let url = format!(
         "{QR_LONG_POLL_URL}?_={}&uuid={}",
@@ -338,8 +340,8 @@ fn fetch_with_jar(
     url: &str,
     timeout: Duration,
     user_agent: &str,
-    cookies: &[(String, String)],
-) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    cookies: &[Cookie],
+) -> Result<(Vec<u8>, Vec<Cookie>)> {
     let agent = agent_no_redirects(timeout)?;
     fetch_with_jar_agent(url, user_agent, cookies, &agent)
 }
@@ -347,17 +349,18 @@ fn fetch_with_jar(
 fn fetch_with_jar_agent(
     url: &str,
     user_agent: &str,
-    cookies: &[(String, String)],
+    cookies: &[Cookie],
     agent: &ureq::Agent,
-) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+) -> Result<(Vec<u8>, Vec<Cookie>)> {
     use std::io::Read as _;
 
-    let mut jar = cookies.to_vec();
+    let mut state = crate::cookiejar::RequestCookies::new(cookies.to_vec(), Vec::new(), url);
     let mut current = url.to_owned();
     for _ in 0..10 {
         let mut request = agent.get(&current).set("User-Agent", user_agent);
-        if !jar.is_empty() {
-            request = request.set("Cookie", &crate::ual::cookie_jar(&jar));
+        let header = state.header_for(&current);
+        if !header.is_empty() {
+            request = request.set("Cookie", &header);
         }
         let response = match request.call() {
             Ok(response) => response,
@@ -376,34 +379,14 @@ fn fetch_with_jar_agent(
             .into_iter()
             .map(str::to_owned)
             .collect();
-        for header in &set_cookies {
-            if !has_cookie_domain(header) {
-                // A host-only cookie from the QR page is invisible to the
-                // callback on a different host, just like in the Go jar.
-                continue;
-            }
-            if let Some((name, value)) = crate::ual::split_cookie(header) {
-                crate::ual::set_cookie(&mut jar, name, value);
-            }
-        }
+        let _ = state.apply_response(&current, &set_cookies);
         let location = response.header("location").unwrap_or_default().to_owned();
         let mut bytes = Vec::new();
         let _ = response.into_reader().read_to_end(&mut bytes);
         if location.is_empty() {
-            return Ok((bytes, jar));
+            return Ok((bytes, state.jar));
         }
-        current = if location.starts_with("http://") || location.starts_with("https://") {
-            location
-        } else if location.starts_with('/') {
-            let scheme_end = current.find("://").unwrap_or(0);
-            let host_end = current[scheme_end + 3..]
-                .find('/')
-                .map(|index| scheme_end + 3 + index)
-                .unwrap_or(current.len());
-            format!("{}{}", &current[..host_end], location)
-        } else {
-            format!("{current}/{location}")
-        };
+        current = cookiejar::resolve_url(&current, &location);
     }
     Err(Error::Protocol("too many login page redirects".to_owned()))
 }
@@ -522,13 +505,6 @@ fn parse_poll(text: &str) -> Result<PollAnswer> {
         "the scan state was not understood: {}",
         text.chars().take(120).collect::<String>()
     )))
-}
-
-fn has_cookie_domain(header: &str) -> bool {
-    header
-        .split(';')
-        .skip(1)
-        .any(|part| part.trim_start().to_ascii_lowercase().starts_with("domain="))
 }
 
 /// Pulls the login uuid out of the QR page.
@@ -835,7 +811,7 @@ mod tests {
                 recorder.lock().unwrap().push(raw);
                 let body = if with_cookie { "second" } else { "first" };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nSet-Cookie: uuid=QR-SESSION; Domain=.qq.com; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: uuid=QR-SESSION; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -845,7 +821,7 @@ mod tests {
         let (first, jar) = fetch_with_jar_agent(&url, "Mozilla/5.0", &[], &agent).unwrap();
         assert_eq!(String::from_utf8_lossy(&first), "first");
         assert_eq!(
-            jar,
+            cookiejar::cookies_for(&jar, &url),
             vec![("uuid".to_owned(), "QR-SESSION".to_owned())]
         );
         let (second, _) = fetch_with_jar_agent(&url, "Mozilla/5.0", &jar, &agent).unwrap();

@@ -270,7 +270,7 @@ pub(crate) fn qr_user_agent(spec: &ChannelSpec) -> &'static str {
     }
     match spec.identity {
         IdentityMode::AppstoreCookies => oauth::YYB_USER_AGENT,
-        IdentityMode::None => crate::http::USER_AGENT,
+        IdentityMode::None => "Mozilla/5.0",
     }
 }
 
@@ -462,7 +462,7 @@ mod tests {
             qr_user_agent(spec(Channel::Appstore)),
             oauth::YYB_USER_AGENT
         );
-        assert_eq!(qr_user_agent(spec(Channel::Pcmgr)), crate::http::USER_AGENT);
+        assert_eq!(qr_user_agent(spec(Channel::Pcmgr)), "Mozilla/5.0");
         assert_eq!(
             qr_user_agent(spec(Channel::GameAssist)),
             gameassist::CEF_VIEW_USER_AGENT

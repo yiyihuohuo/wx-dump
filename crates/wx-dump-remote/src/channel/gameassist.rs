@@ -66,6 +66,7 @@ pub(crate) fn exchange(code: &str, session: &LoginSession) -> Result<Credentials
 }
 
 /// One exchange against an explicit base, so tests can use a loopback server.
+#[cfg(test)]
 fn exchange_at(
     base: &str,
     code: &str,
@@ -86,7 +87,7 @@ fn exchange_at_with_cookies(
     guid: &str,
     qimei36: &str,
     agent: ureq::Agent,
-    session_cookies: &[(String, String)],
+    session_cookies: &[crate::cookiejar::Cookie],
 ) -> Result<Credentials> {
     if code.trim().is_empty() {
         return Err(Error::InvalidArgument(
@@ -101,22 +102,38 @@ fn exchange_at_with_cookies(
     }
 
     // url.Values.Encode() sorts query keys: code, domain, login_type, syzs_prefix, state.
-    let mut url = format!(
+    let callback_url = format!(
         "{base}{PATH_OAUTH}?code={}&domain=1&login_type=wx&syzs_prefix=&state={}",
         ual::encode(code),
         ual::encode(state)
     );
+    let host_url = format!("{base}{PATH_OAUTH}");
     let mut credentials = Credentials {
         provider: Channel::GameAssist,
         ..Credentials::default()
     };
-    let mut jar: Vec<(String, String)> = session_cookies.to_vec();
     let mut recorded_cookies: Vec<(String, String)> = Vec::new();
     let mut body = String::new();
     let mut hops = 0usize;
 
+    // ExchangeCodeWithDevice adds the device cookies to the first request;
+    // http.Client carries them across redirects and refreshes them from the jar.
+    let mut manual: Vec<(String, String)> = Vec::new();
+    let guid = guid.trim();
+    if !guid.is_empty() {
+        manual.push(("guid".to_owned(), guid.to_owned()));
+        manual.push(("syzs_guid".to_owned(), guid.to_owned()));
+        manual.push(("pcyyb_guid".to_owned(), guid.to_owned()));
+    }
+    let qimei36 = qimei36.trim();
+    if !qimei36.is_empty() {
+        manual.push(("qimei36".to_owned(), qimei36.to_owned()));
+    }
+    let mut cookies =
+        crate::cookiejar::RequestCookies::new(session_cookies.to_vec(), manual, &callback_url);
+    let mut url = callback_url.clone();
+
     // The credentials may ride any hop's Set-Cookie, so every 3xx is inspected.
-    let mut first_hop = true;
     for _ in 0..10 {
         let mut request = agent
             .get(&url)
@@ -127,29 +144,9 @@ fn exchange_at_with_cookies(
             .set("Accept-Language", "zh-CN,zh;q=0.9")
             .set("Referer", "https://open.weixin.qq.com/")
             .set("User-Agent", CEF_VIEW_USER_AGENT);
-        let mut cookies = Vec::new();
-        if first_hop {
-            let guid = guid.trim();
-            if !guid.is_empty() {
-                cookies.push(("guid".to_owned(), guid.to_owned()));
-                cookies.push(("syzs_guid".to_owned(), guid.to_owned()));
-                cookies.push(("pcyyb_guid".to_owned(), guid.to_owned()));
-            }
-            let qimei36 = qimei36.trim();
-            if !qimei36.is_empty() {
-                cookies.push(("qimei36".to_owned(), qimei36.to_owned()));
-            }
-        }
-        first_hop = false;
-        for (name, value) in &jar {
-            ual::set_cookie(
-                &mut cookies,
-                name.clone(),
-                value.clone(),
-            );
-        }
-        if !cookies.is_empty() {
-            request = request.set("Cookie", &ual::cookie_jar(&cookies));
+        let header = cookies.header_for(&url);
+        if !header.is_empty() {
+            request = request.set("Cookie", &header);
         }
         let response = match request.call() {
             Ok(response) => response,
@@ -170,41 +167,36 @@ fn exchange_at_with_cookies(
             }
         };
         hops += 1;
-        let cookies: Vec<String> = response
+        let set_cookies: Vec<String> = response
             .all("set-cookie")
             .into_iter()
             .map(str::to_owned)
             .collect();
-        for cookie in cookies {
-            if let Some((name, value)) = ual::split_cookie(&cookie) {
-                recorded_cookies.push((name.clone(), value.clone()));
-                if has_cookie_domain(&cookie) {
-                    ual::set_cookie(&mut jar, name, value);
-                }
-            }
-        }
+        let hop_recorded = cookies.apply_response(&url, &set_cookies);
+        recorded_cookies.extend(hop_recorded.iter().cloned());
         let location = response.header("location").unwrap_or_default().to_owned();
         body = response.into_string().unwrap_or_default();
         if location.is_empty() {
             break;
         }
-        url = if location.starts_with("http://") || location.starts_with("https://") {
-            location
-        } else {
-            format!("{base}{location}")
-        };
+        let next = crate::cookiejar::resolve_url(&url, &location);
+        cookies.on_redirect(&next, &hop_recorded);
+        url = next;
     }
 
     // Mirror ExchangeCodeWithDevice: try the JSON envelope first, then fill any
-    // gaps from the cookies of every hop (jar, then the raw hop record), then
-    // from HTML literals when tokens are still missing. All sources are tried
-    // before a parse error is returned.
+    // gaps from the cookies visible to the callback URL (jar), then the raw hop
+    // record, then from HTML literals when tokens are still missing. All sources
+    // are tried before a parse error is returned.
     let parsed = parse_answer(&body);
     if let Ok(parsed) = &parsed {
         merge(&mut credentials, parsed.clone());
     }
-    for (name, value) in &jar {
-        absorb(&mut credentials, name, value);
+    for (name, value) in crate::cookiejar::cookies_for(&cookies.jar, &callback_url) {
+        absorb(&mut credentials, &name, &value);
+    }
+    for (name, value) in crate::cookiejar::cookies_for(&cookies.jar, &host_url) {
+        absorb(&mut credentials, &name, &value);
     }
     for (name, value) in &recorded_cookies {
         absorb(&mut credentials, name, value);
@@ -232,7 +224,11 @@ fn exchange_at_with_cookies(
     }
     validate_scope(&credentials.scope)?;
     credentials.refreshed_at = now;
-    credentials.cookies = jar;
+    credentials.cookies = cookies
+        .jar
+        .iter()
+        .map(|cookie| (cookie.name.clone(), cookie.value.clone()))
+        .collect();
     Ok(credentials)
 }
 
@@ -821,13 +817,6 @@ fn unquote_js(value: &str) -> String {
     out
 }
 
-fn has_cookie_domain(header: &str) -> bool {
-    header
-        .split(';')
-        .skip(1)
-        .any(|part| part.trim_start().to_ascii_lowercase().starts_with("domain="))
-}
-
 fn normalize_login_type(value: &str) -> String {
     value.trim().to_ascii_uppercase()
 }
@@ -848,11 +837,13 @@ fn validate_scope(scope: &str) -> Result<()> {
 }
 
 /// Tolerates a percent-encoded cookie value (`scope=snsapi_login%2Csnsapi_…`).
+/// Mirrors Go's `decodeCookieValue`: only runs `url.QueryUnescape` when the
+/// value contains a `%` (which also turns `+` into a space).
 fn percent_decode(value: &str) -> String {
-    let value = value.replace('+', " ");
     if !value.contains('%') {
-        return value;
+        return value.to_owned();
     }
+    let value = value.replace('+', " ");
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -983,7 +974,7 @@ mod tests {
 
     #[test]
     fn credential_cookies_are_harvested_across_redirects() {
-        let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Domain=.qq.com; Path=/\r\nSet-Cookie: accesstoken=at2; Domain=.qq.com; Path=/\r\nSet-Cookie: refreshtoken=rt2; Domain=.qq.com; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Domain=.qq.com; Path=/\r\nSet-Cookie: expires_in=3600; Domain=.qq.com; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Path=/\r\nSet-Cookie: accesstoken=at2; Path=/\r\nSet-Cookie: refreshtoken=rt2; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/\r\nSet-Cookie: expires_in=3600; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
         let second = answer("200 OK", "text/html", b"<html>done</html>");
         let (base, seen, handle) = serve(vec![first, second]);
         let credentials = exchange_at(&base, "CODE", "12.5", "", "", agent()).unwrap();
@@ -1030,6 +1021,33 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(credentials.access_token, "at7");
         assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
+    }
+
+    #[test]
+    fn the_callback_path_scope_beats_a_session_scope_cookie_like_the_go_jar() {
+        // A short scope recorded while fetching the QR page (Path=/) must not
+        // hide the granted pair the callback sets on its own path. Go's jar
+        // returns the longer Path first, so the callback cookie wins.
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow8; Path=/\r\nSet-Cookie: accesstoken=at8; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/syzslogin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let second = answer("200 OK", "text/html", b"<html>ok</html>");
+        let (base, seen, handle) = serve(vec![redirect, second]);
+        let mut jar = Vec::new();
+        crate::cookiejar::set_cookies(
+            &mut jar,
+            &format!("{base}/connect/qrconnect?appid=wxef99873dbfab493c"),
+            &["scope=snsapi_login; Path=/".to_owned()],
+        );
+        let credentials =
+            exchange_at_with_cookies(&base, "CODE", "12.34", "", "", agent(), &jar).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
+        assert_eq!(credentials.access_token, "at8");
+        // The callback path cookie rides the redirect hop from the jar.
+        assert!(
+            text(&seen, 1).contains("openid=ow8"),
+            "{}",
+            text(&seen, 1)
+        );
     }
 
     #[test]
@@ -1428,7 +1446,12 @@ mod tests {
         let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let guid = "aaaaaaaa000040008000000000000001";
         let qimei = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let jar = vec![("uuid".to_owned(), "QR-SESSION".to_owned())];
+        let mut jar = Vec::new();
+        crate::cookiejar::set_cookies(
+            &mut jar,
+            &format!("{base}/"),
+            &["uuid=QR-SESSION; Path=/".to_owned()],
+        );
         let credentials =
             exchange_at_with_cookies(&base, "CODE", "12.34", guid, qimei, agent(), &jar).unwrap();
         handle.join().unwrap();

@@ -35,6 +35,7 @@ pub(crate) mod gameassist_device;
 pub(crate) mod syzs_attribute;
 pub mod challenge;
 pub mod channel;
+pub mod cookiejar;
 pub mod error;
 pub(crate) mod http;
 pub mod ilink;
@@ -336,7 +337,7 @@ impl Remote {
     }
 
     /// Keeps the shared QR cookie jar in the resumable pending session.
-    fn remember_session_cookies(&self, session: &LoginSession, cookies: &[(String, String)]) {
+    fn remember_session_cookies(&self, session: &LoginSession, cookies: &[crate::cookiejar::Cookie]) {
         if cookies == session.cookies.as_slice() {
             return;
         }
