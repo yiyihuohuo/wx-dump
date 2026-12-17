@@ -91,6 +91,9 @@ fn parse_go_duration(raw: &str) -> Option<Duration> {
     if text.is_empty() || text.starts_with('-') || text.starts_with('+') {
         return None;
     }
+    if text == "0" {
+        return Some(Duration::ZERO);
+    }
     let bytes = text.as_bytes();
     let mut index = 0usize;
     let mut total = 0.0f64;
@@ -771,6 +774,7 @@ pub(crate) fn ensure_channel_subscription(
     registry().ensure(channel, &guid, &qimei, opts, default_opener())
 }
 
+#[cfg(test)]
 fn ensure_channel_subscription_with(
     channel: &str,
     guid: &str,

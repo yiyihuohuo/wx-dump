@@ -844,7 +844,7 @@ mod remote_impl {
 
     /// The one remembered account, in the shape every caller reads. `null` when none.
     fn account_json(account: &wx_dump_remote::Account, current: bool) -> Value {
-        json!({
+        let mut out = json!({
             "nickName": account.nick_name,
             "avatar": account.avatar,
             "status": account.state.label(false),
@@ -859,7 +859,47 @@ mod remote_impl {
             "lastRefreshAt": account.last_refresh_at,
             "updatedAt": account.updated_at,
             "current": current,
-        })
+        });
+        if let Some(heartbeat) = account_heartbeat_json(account) {
+            out["heartbeat"] = heartbeat;
+        }
+        out
+    }
+
+    /// Heartbeat state for a subscribed App Store / GameAssist account, when
+    /// the account is alive and carries a bound device guid.
+    fn account_heartbeat_json(account: &wx_dump_remote::Account) -> Option<Value> {
+        if account.state == wx_dump_remote::AccountState::Stale {
+            return None;
+        }
+        let product = match account.provider {
+            wx_dump_remote::Channel::Appstore => "appstore",
+            wx_dump_remote::Channel::GameAssist => "gameassist",
+            _ => return None,
+        };
+        let guid = account
+            .session
+            .as_ref()
+            .and_then(|session| session.credentials.as_ref())
+            .map(|credentials| credentials.device_guid.trim())
+            .unwrap_or("");
+        if guid.is_empty() {
+            return None;
+        }
+        let status = wx_dump_remote::lookup_device_subscription(product, guid)?;
+        let mut heartbeat = serde_json::Map::new();
+        heartbeat.insert("connected".to_owned(), json!(status.connected));
+        heartbeat.insert(
+            "interval_seconds".to_owned(),
+            json!(status.interval_seconds),
+        );
+        if status.last_ping_at != 0 {
+            heartbeat.insert("last_ping_at".to_owned(), json!(status.last_ping_at));
+        }
+        if status.next_ping_at != 0 {
+            heartbeat.insert("next_ping_at".to_owned(), json!(status.next_ping_at));
+        }
+        Some(Value::Object(heartbeat))
     }
 
     /// Every login channel, in display order. The desktop UI builds its channel picker
@@ -923,12 +963,20 @@ mod remote_impl {
                     .iter()
                     .map(|a| account_json(a, a.openid == current_openid))
                     .collect();
+                let (active, connected, interval_seconds, timeout_seconds) =
+                    wx_dump_remote::device_subscription_summary();
                 success(
                     "ilink status",
                     json!({
                         "implementation": "native",
                         "account": account_view(&remote),
                         "accounts": accounts,
+                        "subscriptions": {
+                            "active": active,
+                            "connected": connected,
+                            "interval_seconds": interval_seconds,
+                            "timeout_seconds": timeout_seconds,
+                        },
                         "warnings": if stale {
                             vec!["登录已过期，请重新扫码登录".to_owned()]
                         } else {

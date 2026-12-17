@@ -63,7 +63,7 @@ pub struct Store {
 /// Accounts are stored under `provider:identity` (`appstore:<openid>`), but callers
 /// have used the bare openid since before channels existed, so both spellings must
 /// address the same row.
-fn account_matches(account: &Account, provider: Option<Channel>, identity: &str) -> bool {
+pub(crate) fn account_matches(account: &Account, provider: Option<Channel>, identity: &str) -> bool {
     if provider.is_some_and(|wanted| account.provider != wanted) {
         return false;
     }

@@ -179,6 +179,32 @@ fn start_keepalive_task(state: state::AppState) {
     });
 }
 
+/// Restores persistent device subscriptions for alive accounts with a bound
+/// device guid, off the startup path, mirroring the reference client.
+fn start_device_subscription_restore() {
+    std::thread::spawn(move || {
+        let remote = match wx_dump_remote::Remote::open() {
+            Ok(remote) => remote,
+            Err(err) => {
+                tracing::warn!(
+                    target: "wx-dump::server",
+                    error = %err,
+                    "device subscription restore skipped: store error"
+                );
+                return;
+            }
+        };
+        let restored = remote.restore_device_subscriptions();
+        if restored > 0 {
+            tracing::info!(
+                target: "wx-dump::server",
+                restored,
+                "device subscriptions restored"
+            );
+        }
+    });
+}
+
 /// Runs the API until a shutdown signal arrives.
 ///
 /// # Errors
@@ -238,6 +264,7 @@ pub async fn serve(
 
     let state = state::AppState::new(args.admin_key.clone(), args.workspace.clone())?;
     start_keepalive_task(state.clone());
+    start_device_subscription_restore();
     let router = api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -287,6 +314,7 @@ pub async fn serve(
             );
         }
     }
+    wx_dump_remote::stop_device_subscriptions();
     Ok(())
 }
 

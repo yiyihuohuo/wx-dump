@@ -356,13 +356,7 @@ pub(crate) fn ensure_session_subscribe(session: &LoginSession) -> Result<()> {
                         .to_owned(),
                 ));
             };
-            let opts = crate::appstore_device::DialOptions::default();
-            crate::appstore_subscription::ensure_account_device_subscription(
-                "appstore",
-                &guid,
-                &qimei36,
-                &opts,
-            )
+            crate::appstore_device::ensure_subscribe_retry(&guid, &qimei36)
         }
         Channel::GameAssist => {
             let Some((_, guid, qimei36)) = session_device(session) else {

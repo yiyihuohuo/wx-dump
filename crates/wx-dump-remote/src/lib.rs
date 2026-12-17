@@ -174,6 +174,108 @@ pub fn clean_nick(raw: &str) -> String {
     t.to_owned()
 }
 
+/// Live heartbeat metadata of one device subscription connection.
+#[derive(Debug, Clone)]
+pub struct DeviceHeartbeat {
+    pub channel: String,
+    pub connected: bool,
+    pub interval_seconds: i64,
+    pub last_ping_at: i64,
+    pub next_ping_at: i64,
+}
+
+/// Reports the subscription heartbeat for a product (`appstore`/empty or `gameassist`)
+/// and its device guid.
+pub fn lookup_device_subscription(product: &str, guid: &str) -> Option<DeviceHeartbeat> {
+    let status = appstore_subscription::lookup_device_subscription(product, guid)?;
+    Some(DeviceHeartbeat {
+        channel: status.channel,
+        connected: status.connected,
+        interval_seconds: status.interval_seconds,
+        last_ping_at: status.last_ping_at,
+        next_ping_at: status.next_ping_at,
+    })
+}
+
+/// Returns `(active, connected, interval_seconds, timeout_seconds)` for the
+/// subscription daemon's effective timing.
+pub fn device_subscription_summary() -> (usize, usize, u64, u64) {
+    let (active, connected, interval, timeout) = appstore_subscription::subscription_summary();
+    (
+        active,
+        connected,
+        interval.as_secs(),
+        timeout.as_secs(),
+    )
+}
+
+/// Configures the subscription heartbeat interval and Pong wait timeout;
+/// non-positive values fall back to the defaults and out-of-range values are
+/// clamped to 10–300 s / 3–120 s.
+pub fn configure_device_subscription(
+    interval: std::time::Duration,
+    timeout: std::time::Duration,
+) -> (std::time::Duration, std::time::Duration) {
+    appstore_subscription::configure_appstore_subscription(interval, timeout)
+}
+
+/// Stops every active device-subscription heartbeat connection.
+pub fn stop_device_subscriptions() {
+    appstore_subscription::stop_all_device_subscriptions();
+}
+
+/// The subscription target (`provider` + bound `device_guid`) of one account.
+fn account_subscription_target(account: &Account) -> Option<(Channel, String)> {
+    let provider = match account.provider {
+        Channel::Appstore | Channel::GameAssist => account.provider,
+        _ => return None,
+    };
+    let credentials = account.session.as_ref()?.credentials.as_ref()?;
+    let guid = credentials.device_guid.trim();
+    if guid.is_empty() {
+        return None;
+    }
+    Some((provider, guid.to_owned()))
+}
+
+fn channel_subscription_product(channel: Channel) -> Option<&'static str> {
+    match channel {
+        Channel::Appstore => Some("appstore"),
+        Channel::GameAssist => Some("gameassist"),
+        _ => None,
+    }
+}
+
+/// Picks the subscription targets to restore at startup: alive App Store /
+/// GameAssist accounts with a bound device guid. App Store always uses the
+/// currently configured unified qimei36; GameAssist keeps its bound qimei36.
+fn device_subscription_restore_targets(accounts: &[Account]) -> Vec<(String, String, String)> {
+    let mut targets = Vec::new();
+    for account in accounts {
+        if account.state == AccountState::Stale {
+            continue;
+        }
+        let Some((provider, guid)) = account_subscription_target(account) else {
+            continue;
+        };
+        let Some(product) = channel_subscription_product(provider) else {
+            continue;
+        };
+        let qimei = if provider == Channel::Appstore {
+            appstore_device::real_appstore_qimei36()
+        } else {
+            account
+                .session
+                .as_ref()
+                .and_then(|session| session.credentials.as_ref())
+                .map(|credentials| credentials.device_qimei36.trim().to_owned())
+                .unwrap_or_default()
+        };
+        targets.push((product.to_owned(), guid, qimei));
+    }
+    targets
+}
+
 #[derive(Debug, Clone)]
 
 pub struct Remote {
@@ -216,6 +318,7 @@ impl Remote {
         for pending in self.store.pending()? {
             if pending.started_at + pending.expires_in as i64 + 60 < now {
                 self.store.forget_pending(&pending.session_id);
+                self.release_unused_session_subscription(&pending);
             }
         }
         let session = oauth::begin_with(channel, Some("default"))?;
@@ -267,14 +370,17 @@ impl Remote {
             // while the stored account stays the old one.
             if let Err(err) = result {
                 self.store.forget_pending(&session.session_id);
+                self.release_unused_session_subscription(session);
                 return Err(Error::Upstream(format!(
                     "login confirmed, but exchanging it failed: {err}"
                 )));
             }
             self.store.forget_pending(&session.session_id);
+            self.release_unused_session_subscription(session);
         }
         if matches!(status, LoginStatus::Expired | LoginStatus::Cancelled) {
             self.store.forget_pending(&session.session_id);
+            self.release_unused_session_subscription(session);
         }
         Ok(status)
     }
@@ -430,6 +536,9 @@ impl Remote {
                 account.state = AccountState::Stale;
                 account.updated_at = store::now();
                 let _ = self.store.save_account(account.clone());
+                if let Some((provider, guid)) = account_subscription_target(account) {
+                    self.release_unused_device_subscription(provider, &guid);
+                }
             }
             return Err(err);
         }
@@ -508,12 +617,26 @@ impl Remote {
 
     /// Deletes one remembered account by openid.
     pub fn delete_account_by_openid(&self, openid: &str) -> Result<bool> {
-        self.store.delete_account_by_openid(openid)
+        self.delete_account_in(None, openid)
     }
 
     /// Deletes one remembered account; `provider` narrows `identity` to one channel.
     pub fn delete_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
-        self.store.delete_account_in(provider, identity)
+        let affected: Vec<Account> = self
+            .store
+            .accounts()?
+            .into_iter()
+            .filter(|account| store::account_matches(account, provider, identity))
+            .collect();
+        let deleted = self.store.delete_account_in(provider, identity)?;
+        if deleted {
+            for account in &affected {
+                if let Some((product, guid)) = account_subscription_target(account) {
+                    self.release_unused_device_subscription(product, &guid);
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// Whether any account is signed in.
@@ -530,7 +653,90 @@ impl Remote {
 
     /// Deletes the account and every cache tied to it.
     pub fn delete_account(&self) -> Result<()> {
-        self.store.clear()
+        let result = self.store.clear();
+        if result.is_ok() {
+            appstore_subscription::stop_all_device_subscriptions();
+        }
+        result
+    }
+
+    /// Stops a subscribed device that no alive account still binds, mirroring
+    /// the reference client's release rule.
+    fn release_unused_device_subscription(&self, provider: Channel, guid: &str) {
+        let Some(product) = channel_subscription_product(provider) else {
+            return;
+        };
+        let guid = guid.trim();
+        if guid.is_empty() {
+            return;
+        }
+        let accounts = self.store.accounts().unwrap_or_default();
+        for account in &accounts {
+            if account.state == AccountState::Stale || account.provider != provider {
+                continue;
+            }
+            let Some(credentials) = account
+                .session
+                .as_ref()
+                .and_then(|session| session.credentials.as_ref())
+            else {
+                continue;
+            };
+            if credentials
+                .device_guid
+                .trim()
+                .eq_ignore_ascii_case(guid)
+            {
+                return;
+            }
+        }
+        appstore_subscription::stop_device_subscription(product, guid);
+    }
+
+    fn release_unused_session_subscription(&self, session: &LoginSession) {
+        if channel_subscription_product(session.product).is_none() {
+            return;
+        }
+        let guid = session.client_guid.trim();
+        if guid.is_empty() {
+            return;
+        }
+        self.release_unused_device_subscription(session.product, guid);
+    }
+
+    /// Restores subscription heartbeats for alive App Store / GameAssist
+    /// accounts that carry a bound device guid, four at a time.
+    pub fn restore_device_subscriptions(&self) -> usize {
+        let accounts = match self.store.accounts() {
+            Ok(accounts) => accounts,
+            Err(_) => return 0,
+        };
+        let targets = device_subscription_restore_targets(&accounts);
+        if targets.is_empty() {
+            return 0;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let restored = std::sync::atomic::AtomicUsize::new(0);
+        let workers = targets.len().min(4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((product, guid, qimei)) = targets.get(index) else {
+                        break;
+                    };
+                    let opts = appstore_device::DialOptions::default();
+                    if appstore_subscription::ensure_account_device_subscription(
+                        product, guid, qimei, &opts,
+                    )
+                    .is_ok()
+                    {
+                        restored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        restored.into_inner()
     }
 
     // ------------------------------------------------------------------ data
@@ -721,7 +927,14 @@ impl Remote {
 
     /// Marks the stored session as no longer usable.
     pub fn mark_stale(&self) -> Result<()> {
-        self.store.mark_stale()
+        let account = self.store.account()?;
+        self.store.mark_stale()?;
+        if let Some(account) = account {
+            if let Some((product, guid)) = account_subscription_target(&account) {
+                self.release_unused_device_subscription(product, &guid);
+            }
+        }
+        Ok(())
     }
 
     /// The session of the account, rejecting accounts that never completed an exchange.
@@ -916,5 +1129,37 @@ mod tests {
         }
         // Not due means no network and no rewrite: every account is still there.
         assert_eq!(remote.accounts().unwrap().len(), Channel::all().len());
+    }
+
+    #[test]
+    fn restore_targets_skip_stale_and_use_the_configured_appstore_qimei() {
+        let bound_qimei = "a".repeat(36);
+        let mut appstore = due_account(Channel::Appstore);
+        if let Some(credentials) = appstore.session.as_mut().and_then(|s| s.credentials.as_mut()) {
+            credentials.device_guid = "0123456789abcdef0123456789abcdef".to_owned();
+            credentials.device_qimei36 = bound_qimei.clone();
+        }
+        let mut gameassist = due_account(Channel::GameAssist);
+        if let Some(credentials) = gameassist.session.as_mut().and_then(|s| s.credentials.as_mut()) {
+            credentials.device_guid = "fedcba9876543210fedcba9876543210".to_owned();
+            credentials.device_qimei36 = bound_qimei.clone();
+        }
+        let mut stale = due_account(Channel::Appstore);
+        stale.state = AccountState::Stale;
+        if let Some(credentials) = stale.session.as_mut().and_then(|s| s.credentials.as_mut()) {
+            credentials.device_guid = "11111111111111111111111111111111".to_owned();
+        }
+        let accounts = vec![appstore, gameassist, stale, due_account(Channel::Pcmgr)];
+        let targets = device_subscription_restore_targets(&accounts);
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert_eq!(targets[0].0, "appstore");
+        assert_eq!(targets[0].1, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            targets[0].2,
+            crate::appstore_device::real_appstore_qimei36()
+        );
+        assert_eq!(targets[1].0, "gameassist");
+        assert_eq!(targets[1].1, "fedcba9876543210fedcba9876543210");
+        assert_eq!(targets[1].2, bound_qimei);
     }
 }

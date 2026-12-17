@@ -6,9 +6,9 @@
 
 use std::time::Duration;
 
-use crate::appstore_device::{normalize_guid, normalize_qimei36, DialOptions};
+use crate::appstore_device::{fresh_qimei36, normalize_guid, normalize_qimei36, DialOptions};
 use crate::error::{Error, Result};
-use crate::oauth::{new_guid, random_hex, ClientIdentity};
+use crate::oauth::{new_guid, ClientIdentity};
 
 const REGISTER_ATTEMPTS: usize = 2;
 const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(300);
@@ -49,7 +49,7 @@ where
     let qimei36 = bound
         .map(|identity| normalize_qimei36(&identity.qimei36))
         .filter(|qimei| !qimei.is_empty())
-        .unwrap_or_else(|| random_hex(18));
+        .unwrap_or_else(fresh_qimei36);
 
     if ensure_registered && !offline {
         let mut last_error: Option<Error> = None;
