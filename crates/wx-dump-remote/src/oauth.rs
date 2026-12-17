@@ -219,14 +219,19 @@ pub fn begin_with_device(
     bound: Option<&ClientIdentity>,
 ) -> Result<LoginSession> {
     let spec = channel::spec(channel);
-    let (state, client_guid, identity) =
-        if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
-            let identity = crate::appstore_device::resolve_device(bound, true)?;
-            let guid = identity.guid.clone();
-            (guid.clone(), guid, identity)
-        } else {
-            channel::new_state(spec)
-        };
+    let (state, client_guid, identity) = if matches!(channel, Channel::GameAssist) {
+        // GameAssist keeps a numeric OAuth state while registering a separate
+        // guid + qimei36 device identity on `/syzs/subscribe`.
+        let device = crate::gameassist_device::resolve_device(bound, true)?;
+        let (state, _random_guid, _identity) = channel::new_state(spec);
+        (state, device.guid.clone(), device)
+    } else if matches!(spec.identity, channel::IdentityMode::AppstoreCookies) {
+        let identity = crate::appstore_device::resolve_device(bound, true)?;
+        let guid = identity.guid.clone();
+        (guid.clone(), guid, identity)
+    } else {
+        channel::new_state(spec)
+    };
     let url = channel::qr_url(spec, &state);
 
     let body =
@@ -302,42 +307,77 @@ pub fn poll(session: &LoginSession) -> Result<LoginStatus> {
     }
 }
 
-/// Device identity persisted on an App Store login session.
-fn appstore_session_device(session: &LoginSession) -> Option<(String, String)> {
-    if !matches!(session.product, Channel::Appstore) {
-        return None;
+/// Device identity persisted on a subscribe-backed login session.
+fn session_device(session: &LoginSession) -> Option<(Channel, String, String)> {
+    match session.product {
+        Channel::Appstore => {
+            let guid = if session.identity.guid.trim().is_empty() {
+                session.state.trim().to_owned()
+            } else {
+                session.identity.guid.trim().to_owned()
+            };
+            let qimei36 = if session.identity.qimei36.trim().is_empty() {
+                crate::appstore_device::real_appstore_qimei36()
+            } else {
+                session.identity.qimei36.trim().to_owned()
+            };
+            if guid.is_empty() || qimei36.is_empty() {
+                return None;
+            }
+            Some((Channel::Appstore, guid, qimei36))
+        }
+        Channel::GameAssist => {
+            let guid = if session.identity.guid.trim().is_empty() {
+                session.client_guid.trim().to_owned()
+            } else {
+                session.identity.guid.trim().to_owned()
+            };
+            if guid.is_empty() {
+                return None;
+            }
+            let qimei36 = session.identity.qimei36.trim().to_owned();
+            Some((Channel::GameAssist, guid, qimei36))
+        }
+        _ => None,
     }
-    let guid = if session.identity.guid.trim().is_empty() {
-        session.state.trim().to_owned()
-    } else {
-        session.identity.guid.trim().to_owned()
-    };
-    let qimei36 = if session.identity.qimei36.trim().is_empty() {
-        crate::appstore_device::real_appstore_qimei36()
-    } else {
-        session.identity.qimei36.trim().to_owned()
-    };
-    if guid.is_empty() || qimei36.is_empty() {
-        return None;
-    }
-    Some((guid, qimei36))
 }
 
-/// Ensures the persistent subscribe connection for an App Store login is online.
+/// Ensures the persistent subscribe connection for a login is online.
 ///
-/// The gateway refuses `/pc_yyb/pcyyb_oauth` with HTTP 403 unless the
-/// connection registered with the same `guid` is still open, so pollers call
-/// this before polling and again right before the hand-back.
+/// The gateway refuses the OAuth hand-back with HTTP 403 unless the connection
+/// registered with the same `guid` is still open, so pollers call this before
+/// polling and again right before the exchange.
 pub(crate) fn ensure_session_subscribe(session: &LoginSession) -> Result<()> {
-    if !matches!(session.product, Channel::Appstore) {
-        return Ok(());
+    match session.product {
+        Channel::Appstore => {
+            let Some((_, guid, qimei36)) = session_device(session) else {
+                return Err(Error::Protocol(
+                    "the pending login has no appstore device identity; start a new QR login"
+                        .to_owned(),
+                ));
+            };
+            let opts = crate::appstore_device::DialOptions::default();
+            crate::appstore_subscription::ensure_account_device_subscription(
+                "appstore",
+                &guid,
+                &qimei36,
+                &opts,
+            )
+        }
+        Channel::GameAssist => {
+            let Some((_, guid, qimei36)) = session_device(session) else {
+                return Ok(());
+            };
+            let opts = crate::appstore_device::DialOptions::default();
+            crate::appstore_subscription::ensure_account_device_subscription(
+                "gameassist",
+                &guid,
+                &qimei36,
+                &opts,
+            )
+        }
+        _ => Ok(()),
     }
-    let Some((guid, qimei36)) = appstore_session_device(session) else {
-        return Err(Error::Protocol(
-            "the pending login has no appstore device identity; start a new QR login".to_owned(),
-        ));
-    };
-    crate::appstore_device::ensure_subscribe_retry(&guid, &qimei36)
 }
 
 // ---------------------------------------------------------------- internals
@@ -622,14 +662,32 @@ mod tests {
             expires_in: QR_LIFETIME,
         };
         assert_eq!(
-            appstore_session_device(&appstore),
-            Some((identity.guid.clone(), identity.qimei36.clone()))
+            session_device(&appstore),
+            Some((
+                Channel::Appstore,
+                identity.guid.clone(),
+                identity.qimei36.clone()
+            ))
+        );
+        let gameassist = LoginSession {
+            product: Channel::GameAssist,
+            client_guid: identity.guid.clone(),
+            identity: identity.clone(),
+            ..appstore.clone()
+        };
+        assert_eq!(
+            session_device(&gameassist),
+            Some((
+                Channel::GameAssist,
+                identity.guid.clone(),
+                identity.qimei36.clone()
+            ))
         );
         let pcmgr = LoginSession {
             product: Channel::Pcmgr,
             ..appstore
         };
-        assert_eq!(appstore_session_device(&pcmgr), None);
+        assert_eq!(session_device(&pcmgr), None);
     }
 
     /// Hits the real QR endpoint. Run with `cargo test -p wx-dump-remote -- --ignored`.

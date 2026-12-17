@@ -31,6 +31,7 @@ pub mod account;
 pub(crate) mod appstore_attribute;
 pub(crate) mod appstore_device;
 pub(crate) mod appstore_subscription;
+pub(crate) mod gameassist_device;
 pub(crate) mod syzs_attribute;
 pub mod challenge;
 pub mod channel;

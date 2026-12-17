@@ -203,10 +203,11 @@ pub(crate) fn new_state(spec: &ChannelSpec) -> (String, String, ClientIdentity) 
             (guid.clone(), guid, identity)
         }
         StateRule::Numeric => {
-            // The official client sends 100 * Math.random(): a plain decimal.
+            // The official client sends strconv.FormatFloat(100*rand.Float64(),
+            // 'f', 14, 64): a plain decimal with 14 fractional digits.
             let value = rand::random::<f64>() * 100.0;
             (
-                format!("{value:.4}"),
+                format!("{value:.14}"),
                 oauth::random_hex(16),
                 ClientIdentity::default(),
             )
@@ -256,6 +257,9 @@ pub(crate) fn qr_url(spec: &ChannelSpec, state: &str) -> String {
 /// User agent the QR page is fetched with. The App Store page must look like the
 /// client that later hands the scan back; the other channels use a plain browser.
 pub(crate) fn qr_user_agent(spec: &ChannelSpec) -> &'static str {
+    if spec.id == "gameassist" {
+        return gameassist::CEF_VIEW_USER_AGENT;
+    }
     match spec.identity {
         IdentityMode::AppstoreCookies => oauth::YYB_USER_AGENT,
         IdentityMode::None => crate::http::USER_AGENT,
@@ -443,6 +447,10 @@ mod tests {
             oauth::YYB_USER_AGENT
         );
         assert_eq!(qr_user_agent(spec(Channel::Pcmgr)), crate::http::USER_AGENT);
+        assert_eq!(
+            qr_user_agent(spec(Channel::GameAssist)),
+            gameassist::CEF_VIEW_USER_AGENT
+        );
     }
     #[test]
     fn the_gameassist_page_registers_the_callback_query_and_runtime_scope() {

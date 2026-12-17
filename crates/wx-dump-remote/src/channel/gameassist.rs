@@ -49,11 +49,27 @@ pub(crate) const CEF_VIEW_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win6
 /// Exchanges the confirmed scan into GameAssist credentials.
 pub(crate) fn exchange(code: &str, session: &LoginSession) -> Result<Credentials> {
     let agent = http::agent_no_redirects(Duration::from_secs(20))?;
-    exchange_at(BASE_URL, code, &session.state, agent)
+    let guid = if session.client_guid.trim().is_empty() {
+        session.identity.guid.trim()
+    } else {
+        session.client_guid.trim()
+    };
+    let qimei36 = session.identity.qimei36.trim();
+    let mut credentials = exchange_at(BASE_URL, code, &session.state, guid, qimei36, agent)?;
+    credentials.device_guid = guid.to_owned();
+    credentials.device_qimei36 = qimei36.to_owned();
+    Ok(credentials)
 }
 
 /// One exchange against an explicit base, so tests can use a loopback server.
-fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Result<Credentials> {
+fn exchange_at(
+    base: &str,
+    code: &str,
+    state: &str,
+    guid: &str,
+    qimei36: &str,
+    agent: ureq::Agent,
+) -> Result<Credentials> {
     if code.trim().is_empty() {
         return Err(Error::InvalidArgument(
             "the GameAssist hand-back carried no authorization code".to_owned(),
@@ -66,8 +82,9 @@ fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Resul
         ));
     }
 
+    // url.Values.Encode() sorts query keys: code, domain, login_type, syzs_prefix, state.
     let mut url = format!(
-        "{base}{PATH_OAUTH}?login_type=wx&domain=1&syzs_prefix=&code={}&state={}",
+        "{base}{PATH_OAUTH}?code={}&domain=1&login_type=wx&syzs_prefix=&state={}",
         ual::encode(code),
         ual::encode(state)
     );
@@ -81,14 +98,40 @@ fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Resul
     let mut hops = 0usize;
 
     // The credentials may ride any hop's Set-Cookie, so every 3xx is inspected.
+    let mut first_hop = true;
     for _ in 0..10 {
         let mut request = agent
             .get(&url)
-            .set("Accept", "text/html,application/json")
+            .set(
+                "Accept",
+                "text/html,application/json,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            )
+            .set("Accept-Language", "zh-CN,zh;q=0.9")
             .set("Referer", "https://open.weixin.qq.com/")
-            .set("User-Agent", http::USER_AGENT);
-        if !jar.is_empty() {
-            request = request.set("Cookie", &ual::cookie_jar(&jar));
+            .set("User-Agent", CEF_VIEW_USER_AGENT);
+        let mut cookies = Vec::new();
+        if first_hop {
+            let guid = guid.trim();
+            if !guid.is_empty() {
+                cookies.push(("guid".to_owned(), guid.to_owned()));
+                cookies.push(("syzs_guid".to_owned(), guid.to_owned()));
+                cookies.push(("pcyyb_guid".to_owned(), guid.to_owned()));
+            }
+            let qimei36 = qimei36.trim();
+            if !qimei36.is_empty() {
+                cookies.push(("qimei36".to_owned(), qimei36.to_owned()));
+            }
+        }
+        first_hop = false;
+        for (name, value) in &jar {
+            ual::set_cookie(
+                &mut cookies,
+                name.clone(),
+                value.clone(),
+            );
+        }
+        if !cookies.is_empty() {
+            request = request.set("Cookie", &ual::cookie_jar(&cookies));
         }
         let response = match request.call() {
             Ok(response) => response,
@@ -154,16 +197,16 @@ fn exchange_at(base: &str, code: &str, state: &str, agent: ureq::Agent) -> Resul
             body.len()
         )));
     }
-    // The granted scope is reported, not enforced: the Mini Program scope is what
-    // the login-buffer gateway ultimately needs, and a callback that under-reports
-    // it (cookies carry the short form) must not fail a working authorization. A
-    // refused buffer below names the scope that was actually granted.
+    credentials.login_type = normalize_login_type(&credentials.login_type);
+    if credentials.login_type.is_empty() {
+        credentials.login_type = "WX".to_owned();
+    }
     let now = crate::store::now();
-    if credentials.expires_at <= now {
-        // A schedule, not a claim: the scan window is longer than the token.
+    if credentials.expires_at == 0 {
         credentials.expires_in = FALLBACK_LIFETIME;
         credentials.expires_at = now + FALLBACK_LIFETIME;
     }
+    validate_scope(&credentials.scope)?;
     credentials.refreshed_at = now;
     credentials.cookies = jar;
     Ok(credentials)
@@ -323,7 +366,7 @@ fn parse_answer(body: &str) -> Result<Credentials> {
     out.open_id = text(nested, &["openId", "open_id"]);
     out.access_token = text(nested, &["accessToken", "access_token"]);
     out.refresh_token = text(nested, &["refreshToken", "refresh_token"]);
-    out.login_type = text(nested, &["loginType", "login_type"]);
+    out.login_type = normalize_login_type(&text(nested, &["loginType", "login_type"]));
     if out.login_type.is_empty() {
         out.login_type = "WX".to_owned();
     }
@@ -341,7 +384,7 @@ fn parse_answer(body: &str) -> Result<Credentials> {
     let expires_in = number(nested, &["expiresIn", "expires_in"]);
     if expire_time > 0 {
         out.expires_at = expire_time;
-        out.expires_in = (expire_time - now).max(0);
+        out.expires_in = expire_time - now;
     } else if expires_in > 0 {
         out.expires_in = expires_in;
         out.expires_at = now + expires_in;
@@ -359,6 +402,9 @@ fn merge(into: &mut Credentials, from: Credentials) {
     }
     if into.refresh_token.is_empty() {
         into.refresh_token = from.refresh_token;
+    }
+    if !from.login_type.is_empty() {
+        into.login_type = from.login_type;
     }
     if into.scope.is_empty() {
         into.scope = from.scope;
@@ -383,7 +429,15 @@ fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
         "openid" if credentials.open_id.is_empty() => credentials.open_id = value,
         "accesstoken" if credentials.access_token.is_empty() => credentials.access_token = value,
         "refreshtoken" if credentials.refresh_token.is_empty() => credentials.refresh_token = value,
-        "logintype" if credentials.login_type.is_empty() => credentials.login_type = value,
+        "logintype" if credentials.login_type.is_empty() => {
+            credentials.login_type = normalize_login_type(&value);
+        }
+        "nickname" => {
+            credentials
+                .extra
+                .entry("nickname".to_owned())
+                .or_insert(value);
+        }
         "scope" if credentials.scope.is_empty() => credentials.scope = value,
         "expires_in" if credentials.expires_at == 0 => {
             if let Ok(seconds) = value.parse::<i64>() {
@@ -397,18 +451,76 @@ fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
     }
 }
 
-/// Reads credential literals a callback page writes with `document.cookie`.
+/// Reads credential literals a callback page writes with `document.cookie` /
+/// `setCookie(...)` style script assignments.
 fn absorb_html(credentials: &mut Credentials, body: &str) {
-    let Ok(pattern) = regex::Regex::new(r#"(?i)document\.cookie\s*=\s*"((?:[^"\\]|\\.)*)""#) else {
+    let Ok(pattern) = regex::Regex::new(
+        r#"(?i)(?:document\.cookie|setCookie)\s*[(=]\s*"((?:[^"\\]|\\.)*)"|"((?:[^"\\]|\\.)+?)"\s*,\s*"((?:[^"\\]|\\.)+?)""#,
+    ) else {
         return;
     };
-    for capture in pattern.captures_iter(body) {
-        for part in capture[1].split(';') {
-            if let Some((name, value)) = part.trim().split_once('=') {
-                absorb(credentials, name.trim(), value.trim());
+    let mut picked = false;
+    for capture in pattern.captures_iter(body).take(200) {
+        if let Some(first) = capture.get(1) {
+            for part in first.as_str().split(';') {
+                if let Some((name, value)) = part.trim().split_once('=') {
+                    let before = credentials.clone();
+                    absorb(credentials, &unquote_js(name.trim()), &unquote_js(value.trim()));
+                    if *credentials != before {
+                        picked = true;
+                    }
+                }
             }
+            continue;
+        }
+        let (Some(name), Some(value)) = (capture.get(2), capture.get(3)) else {
+            continue;
+        };
+        let before = credentials.clone();
+        absorb(
+            credentials,
+            &unquote_js(name.as_str()),
+            &unquote_js(value.as_str()),
+        );
+        if *credentials != before {
+            picked = true;
         }
     }
+    let _ = picked;
+}
+
+fn unquote_js(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn normalize_login_type(value: &str) -> String {
+    value.trim().to_ascii_uppercase()
+}
+
+fn validate_scope(scope: &str) -> Result<()> {
+    if scope.trim().is_empty() {
+        return Ok(());
+    }
+    if scope
+        .split(',')
+        .any(|item| item.trim() == "snsapi_runtime_pcsdk")
+    {
+        return Ok(());
+    }
+    Err(Error::Upstream(
+        "GameAssist authorization missing mini-program scope".to_owned(),
+    ))
 }
 
 /// Tolerates a percent-encoded cookie value (`scope=snsapi_login%2Csnsapi_…`).
@@ -519,7 +631,7 @@ mod tests {
         let body = r#"{"code":0,"userInfo":{"openId":"ow1","accessToken":"at1","refreshToken":"rt1","loginType":"WX","scope":"snsapi_login,snsapi_runtime_pcsdk","expiresIn":7200,"username":"玩家"}}"#;
         let (base, seen, handle) =
             serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
-        let credentials = exchange_at(&base, "CODE", "49.5774", agent()).unwrap();
+        let credentials = exchange_at(&base, "CODE", "49.5774", "", "", agent()).unwrap();
         handle.join().unwrap();
 
         assert_eq!(credentials.provider, Channel::GameAssist);
@@ -550,7 +662,7 @@ mod tests {
         let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Path=/\r\nSet-Cookie: accesstoken=at2; Path=/\r\nSet-Cookie: refreshtoken=rt2; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/\r\nSet-Cookie: expires_in=3600; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
         let second = answer("200 OK", "text/html", b"<html>done</html>");
         let (base, seen, handle) = serve(vec![first, second]);
-        let credentials = exchange_at(&base, "CODE", "12.5", agent()).unwrap();
+        let credentials = exchange_at(&base, "CODE", "12.5", "", "", agent()).unwrap();
         handle.join().unwrap();
 
         assert_eq!(credentials.open_id, "ow2");
@@ -566,7 +678,7 @@ mod tests {
 
     #[test]
     fn a_non_numeric_state_is_refused_before_any_request() {
-        let error = exchange_at("http://127.0.0.1:1", "CODE", "abc", agent()).unwrap_err();
+        let error = exchange_at("http://127.0.0.1:1", "CODE", "abc", "", "", agent()).unwrap_err();
         assert!(error.to_string().contains("numeric"), "{error}");
     }
 
@@ -574,7 +686,7 @@ mod tests {
     fn a_refusal_reports_the_business_code() {
         let body = r#"{"code":-109,"msg":"params invalid"}"#;
         let (base, _, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
-        let error = exchange_at(&base, "CODE", "12.5", agent()).unwrap_err();
+        let error = exchange_at(&base, "CODE", "12.5", "", "", agent()).unwrap_err();
         handle.join().unwrap();
         assert!(error.to_string().contains("-109"), "{error}");
     }
@@ -590,7 +702,7 @@ mod tests {
             redirect,
             answer("200 OK", "application/json", body.as_bytes()),
         ]);
-        let credentials = exchange_at(&base, "CODE", "12.5", agent()).unwrap();
+        let credentials = exchange_at(&base, "CODE", "12.5", "", "", agent()).unwrap();
         handle.join().unwrap();
         assert_eq!(credentials.access_token, "at7");
         assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
@@ -661,5 +773,75 @@ mod tests {
         assert_eq!(payload["extInfo"]["listS"]["user_id"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listS"]["unionid"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listI"]["user_type"]["value"][0], 0);
+    }
+
+    #[test]
+    fn the_callback_carries_device_cookies_and_the_official_cef_headers() {
+        let body = r#"{"code":0,"userInfo":{"openId":"ow-dev","accessToken":"at-dev","refreshToken":"rt-dev","loginType":"wx","scope":"snsapi_login,snsapi_runtime_pcsdk","expiresIn":7200}}"#;
+        let (base, seen, handle) = serve(vec![answer(
+            "200 OK",
+            "application/json",
+            body.as_bytes(),
+        )]);
+        let guid = "aaaaaaaa000040008000000000000001";
+        let qimei = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let credentials =
+            exchange_at(&base, "CODE", "12.34", guid, qimei, agent()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.login_type, "WX");
+        assert_eq!(credentials.device_guid, ""); // exchange() attaches it from the session
+        let request = text(&seen, 0);
+        assert!(
+            request.starts_with(
+                "GET /syzslogin/syzs_oauth?code=CODE&domain=1&login_type=wx&syzs_prefix=&state=12.34 HTTP/1.1"
+            ),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!(
+                "Cookie: guid={guid}; syzs_guid={guid}; pcyyb_guid={guid}; qimei36={qimei}"
+            )),
+            "{request}"
+        );
+        assert!(request.contains("User-Agent: "), "{request}");
+        assert!(request.contains("SYZSAppClient/6.10.7110.578"), "{request}");
+        assert!(request.contains("Accept-Language: zh-CN,zh;q=0.9"), "{request}");
+        assert!(request.contains("Referer: https://open.weixin.qq.com/"), "{request}");
+    }
+
+    #[test]
+    fn a_missing_scope_is_allowed_but_a_short_scope_is_refused_and_past_expiry_is_kept() {
+        let body = r#"{"code":0,"userInfo":{"openId":"ow-p","accessToken":"at-p","refreshToken":"rt-p","scope":"snsapi_login","expireTime":100}}"#;
+        let (base, _, handle) = serve(vec![answer(
+            "200 OK",
+            "application/json",
+            body.as_bytes(),
+        )]);
+        let error = exchange_at(&base, "CODE", "12.34", "", "", agent()).unwrap_err();
+        handle.join().unwrap();
+        assert!(error.to_string().contains("scope"), "{error}");
+
+        let body = r#"{"code":0,"userInfo":{"openId":"ow-past","accessToken":"at-past","refreshToken":"rt-past","scope":"snsapi_login,snsapi_runtime_pcsdk","expireTime":100}}"#;
+        let (base, _, handle) = serve(vec![answer(
+            "200 OK",
+            "application/json",
+            body.as_bytes(),
+        )]);
+        let credentials = exchange_at(&base, "CODE", "12.34", "", "", agent()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.expires_at, 100);
+
+        // Without any lifetime the callback gets the two-hour fallback schedule.
+        let body = r#"{"code":0,"userInfo":{"openId":"ow-fb","accessToken":"at-fb","refreshToken":"rt-fb","scope":"snsapi_login,snsapi_runtime_pcsdk"}}"#;
+        let (base, _, handle) = serve(vec![answer(
+            "200 OK",
+            "application/json",
+            body.as_bytes(),
+        )]);
+        let before = crate::store::now();
+        let credentials = exchange_at(&base, "CODE", "12.34", "", "", agent()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.expires_in, 7200);
+        assert!(credentials.expires_at >= before + 7200);
     }
 }
