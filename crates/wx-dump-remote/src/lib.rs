@@ -420,6 +420,9 @@ impl Remote {
         }
         // The channel knows its own renewal chain (App Store: refresh, then one
         // signed check-login when the gateway wraps the rejection with -109).
+        let original_expires_at = credentials.expires_at;
+        let original_access = credentials.access_token.clone();
+        let original_refresh = credentials.refresh_token.clone();
         if let Err(err) = channel::refresh(provider, &mut credentials) {
             // Only a definitive credential rejection marks the account expired;
             // a network or proxy failure says nothing about the session.
@@ -429,6 +432,15 @@ impl Remote {
                 let _ = self.store.save_account(account.clone());
             }
             return Err(err);
+        }
+        // Only a moved expiry or rotated token counts as a renewal;
+        // confirmation-only probes preserve the existing credential state and
+        // schedule without rewriting.
+        let renewed = credentials.expires_at != original_expires_at
+            || credentials.access_token != original_access
+            || credentials.refresh_token != original_refresh;
+        if !renewed && account.state == AccountState::Online {
+            return Ok(());
         }
 
         // A re-scan during the network call must win: its account and credentials
@@ -446,26 +458,13 @@ impl Remote {
             .session
             .take()
             .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
-        session.credentials = Some(credentials.clone());
+        session.credentials = Some(credentials);
         account.session = Some(session);
         account.state = AccountState::Online;
         account.last_refresh_at = store::now();
         account.updated_at = account.last_refresh_at;
-        self.store.save_account(account.clone())?;
-
-        // Keepalive only renews credentials and the unconsumed WMPF ticket. It
-        // intentionally does not run ManualAuth: that rotates iLink session keys
-        // and can invalidate a launch already in progress.
-        let device = if account.device.trim().is_empty() {
-            "default".to_owned()
-        } else {
-            account.device.clone()
-        };
-        let launch_buffer = channel::login_buffer(provider, &credentials, &device)?;
-        if let Some(session) = account.session.as_mut() {
-            session.launch_buffer = launch_buffer;
-        }
-        account.updated_at = store::now();
+        // Official token keepalive does not obtain a new iLink login buffer.
+        // Buffer recovery happens on demand, when a protocol call needs it.
         self.store.save_account(account.clone())
     }
 
