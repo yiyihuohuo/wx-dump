@@ -102,6 +102,8 @@ pub(crate) struct ChannelSpec {
     pub identity: IdentityMode,
     pub fast_login: bool,
     pub self_redirect: bool,
+    /// Optional fixed QR page style (GameAssist sends `style=black`).
+    pub style: Option<&'static str>,
     /// Whether the QR parameters must be escaped as single values.
     ///
     /// The redirect URI carries its own query string (`?login_type=WX`); every
@@ -128,6 +130,7 @@ static APPSTORE: ChannelSpec = ChannelSpec {
     identity: IdentityMode::AppstoreCookies,
     fast_login: true,
     self_redirect: true,
+    style: None,
     strict_encoding: true,
     available: true,
 };
@@ -136,16 +139,16 @@ static GAMEASSIST: ChannelSpec = ChannelSpec {
     id: "gameassist",
     name: "手游助手",
     appid: "wxef99873dbfab493c",
-    // The callback query is part of the registered redirect: without it WeChat
-    // grants only `snsapi_login` and the hand-back afterwards has no runtime
-    // scope, which the login-buffer gateway refuses.
+    // GameAssist.exe constructs the registered redirect through
+    // url.Values.Encode(), which sorts the nested query keys.
     redirect:
-        "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth?login_type=wx&domain=1&syzs_prefix=",
+        "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth?domain=1&login_type=wx&syzs_prefix=",
     scope: "snsapi_login,snsapi_runtime_pcsdk",
     state: StateRule::Numeric,
     identity: IdentityMode::None,
     fast_login: true,
     self_redirect: true,
+    style: Some("black"),
     strict_encoding: true,
     available: true,
 };
@@ -160,6 +163,7 @@ static PCMGR: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
+    style: None,
     strict_encoding: true,
     available: true,
 };
@@ -174,6 +178,7 @@ static QQBROWSER: ChannelSpec = ChannelSpec {
     identity: IdentityMode::None,
     fast_login: false,
     self_redirect: true,
+    style: None,
     strict_encoding: true,
     available: true,
 };
@@ -244,6 +249,9 @@ pub(crate) fn qr_url(spec: &ChannelSpec, state: &str) -> String {
     }
     if spec.self_redirect {
         params.push(("self_redirect", "true".to_owned()));
+    }
+    if let Some(style) = spec.style {
+        params.push(("style", style.to_owned()));
     }
     params.sort_by(|left, right| left.0.cmp(right.0));
     let query = params
@@ -455,19 +463,11 @@ mod tests {
     #[test]
     fn the_gameassist_page_registers_the_callback_query_and_runtime_scope() {
         let url = qr_url(spec(Channel::GameAssist), "12.5");
-        // The registered redirect includes its query; WeChat only grants the
-        // runtime scope when that exact callback is presented.
-        assert!(
-            url.contains(
-                "redirect_uri=https%3A%2F%2Fyybadaccess.3g.qq.com%2Fsyzslogin%2Fsyzs_oauth%3Flogin_type%3Dwx%26domain%3D1%26syzs_prefix%3D"
-            ),
+        assert_eq!(
+            url,
+            "https://open.weixin.qq.com/connect/qrconnect?appid=wxef99873dbfab493c&fast_login=1&redirect_uri=https%3A%2F%2Fyybadaccess.3g.qq.com%2Fsyzslogin%2Fsyzs_oauth%3Fdomain%3D1%26login_type%3Dwx%26syzs_prefix%3D&response_type=code&scope=snsapi_login%2Csnsapi_runtime_pcsdk&self_redirect=true&state=12.5&style=black",
             "{url}"
         );
-        assert!(
-            url.contains("scope=snsapi_login%2Csnsapi_runtime_pcsdk"),
-            "{url}"
-        );
-        assert!(url.contains("fast_login=1"), "{url}");
     }
 
     #[test]

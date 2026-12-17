@@ -93,10 +93,10 @@ fn exchange_at(
     );
     let mut credentials = Credentials {
         provider: Channel::GameAssist,
-        login_type: "WX".to_owned(),
         ..Credentials::default()
     };
     let mut jar: Vec<(String, String)> = Vec::new();
+    let mut recorded_cookies: Vec<(String, String)> = Vec::new();
     let mut body = String::new();
     let mut hops = 0usize;
 
@@ -162,6 +162,7 @@ fn exchange_at(
             .collect();
         for cookie in cookies {
             if let Some((name, value)) = ual::split_cookie(&cookie) {
+                recorded_cookies.push((name.clone(), value.clone()));
                 ual::set_cookie(&mut jar, name, value);
             }
         }
@@ -177,24 +178,27 @@ fn exchange_at(
         };
     }
 
-    // The reference client reads the JSON envelope first and only fills gaps from
-    // cookies: the callback cookies carry the short `snsapi_login` scope, while the
-    // envelope carries the granted pair. Applying the cookies first would hide the
-    // runtime scope and make a valid authorization look under-scoped.
-    match parse_answer(&body) {
-        Ok(parsed) => merge(&mut credentials, parsed),
-        // A refusal is the service's answer, not a shape problem: surface it.
-        Err(err @ Error::Upstream(_)) => return Err(err),
-        Err(_) => {}
+    // Mirror ExchangeCodeWithDevice: try the JSON envelope first, then fill any
+    // gaps from the cookies of every hop (jar, then the raw hop record), then
+    // from HTML literals when tokens are still missing. All sources are tried
+    // before a parse error is returned.
+    let parsed = parse_answer(&body);
+    if let Ok(parsed) = &parsed {
+        merge(&mut credentials, parsed.clone());
     }
     for (name, value) in &jar {
         absorb(&mut credentials, name, value);
     }
-    // And the HTML hop may write the cookies from script rather than headers.
-    if credentials.access_token.is_empty() {
+    for (name, value) in &recorded_cookies {
+        absorb(&mut credentials, name, value);
+    }
+    if credentials.open_id.is_empty() || credentials.access_token.is_empty() {
         absorb_html(&mut credentials, &body);
     }
     if credentials.access_token.is_empty() || credentials.open_id.is_empty() {
+        if let Err(err) = parsed {
+            return Err(err);
+        }
         return Err(Error::Upstream(format!(
             "the GameAssist hand-back carried no tokens ({hops} hop(s), {} bytes)",
             body.len()
@@ -457,7 +461,14 @@ fn request_credentials_at(
             "missing refresh token".to_owned(),
         )));
     }
-    let expected_login_type = normalize_login_type(&credentials.login_type);
+    let expected_login_type = {
+        let normalized = normalize_login_type(&credentials.login_type);
+        if normalized.is_empty() {
+            "WX".to_owned()
+        } else {
+            normalized
+        }
+    };
     let body = serde_json::json!({
         "userInfo": {
             "openId": credentials.open_id,
@@ -639,7 +650,7 @@ fn parse_answer(body: &str) -> Result<Credentials> {
     let object = top
         .as_object()
         .ok_or_else(|| Error::Protocol("the GameAssist answer is not an object".to_owned()))?;
-    let code = number(&top, &["code"]);
+    let code = parse_business_code(&top)?;
     if code != 0 {
         return Err(Error::Upstream(format!(
             "the GameAssist hand-back was refused (code {code})"
@@ -660,9 +671,6 @@ fn parse_answer(body: &str) -> Result<Credentials> {
     out.access_token = text(nested, &["accessToken", "access_token"]);
     out.refresh_token = text(nested, &["refreshToken", "refresh_token"]);
     out.login_type = normalize_login_type(&text(nested, &["loginType", "login_type"]));
-    if out.login_type.is_empty() {
-        out.login_type = "WX".to_owned();
-    }
     out.scope = text(nested, &["scope"]);
     let nickname = text(nested, &["username", "nickname", "nickName"]);
     if !nickname.is_empty() {
@@ -793,12 +801,7 @@ fn unquote_js(value: &str) -> String {
 }
 
 fn normalize_login_type(value: &str) -> String {
-    let normalized = value.trim().to_ascii_uppercase();
-    if normalized.is_empty() {
-        "WX".to_owned()
-    } else {
-        normalized
-    }
+    value.trim().to_ascii_uppercase()
 }
 
 fn validate_scope(scope: &str) -> Result<()> {
@@ -818,8 +821,9 @@ fn validate_scope(scope: &str) -> Result<()> {
 
 /// Tolerates a percent-encoded cookie value (`scope=snsapi_login%2Csnsapi_…`).
 fn percent_decode(value: &str) -> String {
+    let value = value.replace('+', " ");
     if !value.contains('%') {
-        return value.to_owned();
+        return value;
     }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -844,6 +848,21 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// Reads the first string field of `keys`, tolerating numbers.
+fn parse_business_code(top: &Value) -> Result<i64> {
+    match top.get("code") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| Error::Protocol("invalid GameAssist code exchange response".to_owned())),
+        Some(Value::String(text)) => text.trim().parse::<i64>().map_err(|_| {
+            Error::Protocol("invalid GameAssist code exchange response".to_owned())
+        }),
+        Some(_) => Err(Error::Protocol(
+            "invalid GameAssist code exchange response".to_owned(),
+        )),
+    }
+}
+
 fn text(value: &Value, keys: &[&str]) -> String {
     keys.iter()
         .filter_map(|key| value.get(*key))
@@ -1050,6 +1069,23 @@ mod tests {
         assert_eq!(payload["extInfo"]["listS"]["user_id"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listS"]["unionid"]["value"][0], "ow3");
         assert_eq!(payload["extInfo"]["listI"]["user_type"]["value"][0], 1);
+    }
+
+    #[test]
+    fn the_real_callback_cookie_handoff_keeps_the_runtime_scope_and_lifetime() {
+        let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=oLvh; Path=/; Domain=.qq.com\r\nSet-Cookie: accesstoken=1_a; Path=/; Domain=.qq.com\r\nSet-Cookie: refreshtoken=1_r; Path=/; Domain=.qq.com\r\nSet-Cookie: logintype=wx; Path=/; Domain=.qq.com\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/; Domain=.qq.com\r\nSet-Cookie: expires_in=7200; Path=/; Domain=.qq.com\r\nSet-Cookie: appid=wxef99873dbfab493c; Path=/; Domain=.qq.com\r\nSet-Cookie: syzs_prefix=; Path=/; Domain=.qq.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let second = answer("200 OK", "text/html", b"<html>ok</html>");
+        let (base, seen, handle) = serve(vec![first, second]);
+        let credentials = exchange_at(&base, "CODE", "12.34", "guid", "qimei", agent()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.open_id, "oLvh");
+        assert_eq!(credentials.access_token, "1_a");
+        assert_eq!(credentials.refresh_token, "1_r");
+        assert_eq!(credentials.login_type, "WX");
+        assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
+        assert_eq!(credentials.expires_in, 7200);
+        assert!(credentials.expires_at > crate::store::now());
+        assert!(seen.lock().unwrap().len() == 2);
     }
 
     #[test]
