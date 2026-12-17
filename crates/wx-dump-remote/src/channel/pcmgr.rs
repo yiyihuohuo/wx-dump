@@ -1063,6 +1063,7 @@ mod tests {
             product: Channel::Pcmgr,
             client_guid: String::new(),
             identity: Default::default(),
+            cookies: Vec::new(),
             started_at: 0,
             expires_in: 1,
         };

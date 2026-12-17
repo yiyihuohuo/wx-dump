@@ -17,7 +17,7 @@ use crate::channel::{self, Channel};
 use crate::error::{Error, Result};
 use crate::store::now;
 
-pub(crate) use crate::http::{agent, agent_no_redirects, get, get_with_user_agent};
+pub(crate) use crate::http::{agent, agent_no_redirects};
 #[cfg(test)]
 pub(crate) use crate::http::{
     agent_no_redirects_direct, agent_no_redirects_with_proxy, fetch_with_proxy, USER_AGENT,
@@ -147,6 +147,13 @@ pub struct LoginSession {
     /// Client identity cookies this attempt presents to the access service.
     #[serde(default)]
     pub identity: ClientIdentity,
+    /// Cookies set by the QR page, QR bitmap and long poll.
+    ///
+    /// The reference keeps one cookie jar for the whole scan (page → poll →
+    /// callback). Several channels need those cookies on the hand-back, so the
+    /// jar travels with a resumable pending session.
+    #[serde(default)]
+    pub cookies: Vec<(String, String)>,
     /// Unix seconds when the QR was issued.
     pub started_at: i64,
     /// Validity window, in seconds.
@@ -234,11 +241,8 @@ pub fn begin_with_device(
     };
     let url = channel::qr_url(spec, &state);
 
-    let body =
-        match get_with_user_agent(&url, Duration::from_secs(20), channel::qr_user_agent(spec)) {
-            Ok(body) => body,
-            Err(err) => return Err(err),
-        };
+    let (body, cookies) =
+        fetch_with_jar(&url, Duration::from_secs(20), channel::qr_user_agent(spec), &[])?;
     let html = String::from_utf8_lossy(&body);
     let Some(uuid) = parse_uuid(&html) else {
         return Err(Error::Protocol(
@@ -254,6 +258,7 @@ pub fn begin_with_device(
         product: channel,
         client_guid,
         identity,
+        cookies,
         started_at: now(),
         expires_in: QR_LIFETIME,
     })
@@ -264,9 +269,12 @@ pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
     begin_with(Channel::Appstore, login_id)
 }
 
-/// Downloads the QR bitmap.
-pub fn image(qr_url: &str) -> Result<Vec<u8>> {
-    let bytes = get(qr_url, Duration::from_secs(20))?;
+/// Downloads every QR bitmap with the session's cookie jar.
+pub fn image_with_cookies(
+    qr_url: &str,
+    cookies: &[(String, String)],
+) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    let (bytes, jar) = fetch_with_jar(qr_url, Duration::from_secs(20), crate::http::USER_AGENT, cookies)?;
     let looks_like_image = bytes.starts_with(b"\x89PNG")
         || bytes.starts_with(&[0xff, 0xd8])
         || bytes.starts_with(b"GIF8");
@@ -275,17 +283,26 @@ pub fn image(qr_url: &str) -> Result<Vec<u8>> {
             "the QR endpoint returned something that is not an image".to_owned(),
         ));
     }
-    Ok(bytes)
+    Ok((bytes, jar))
 }
 
-/// Polls the scan state once. The endpoint may block for up to ~25 seconds.
-pub fn poll(session: &LoginSession) -> Result<LoginStatus> {
+pub fn image(qr_url: &str) -> Result<Vec<u8>> {
+    image_with_cookies(qr_url, &[]).map(|(bytes, _)| bytes)
+}
+
+/// Polls the scan state once, carrying and updating the session cookie jar.
+/// The endpoint may block for up to ~25 seconds.
+pub fn poll_with_cookies(
+    session: &LoginSession,
+    cookies: &mut Vec<(String, String)>,
+) -> Result<LoginStatus> {
     let url = format!(
         "{QR_LONG_POLL_URL}?_={}&uuid={}",
         now_millis(),
         session.session_id
     );
-    let body = get_with_user_agent(&url, Duration::from_secs(35), "Mozilla/5.0")?;
+    let (body, jar) = fetch_with_jar(&url, Duration::from_secs(35), "Mozilla/5.0", cookies)?;
+    *cookies = jar;
     let text = String::from_utf8_lossy(&body);
     let parsed = parse_poll(&text)?;
     match parsed.code {
@@ -305,6 +322,90 @@ pub fn poll(session: &LoginSession) -> Result<LoginStatus> {
         403 => Ok(LoginStatus::Cancelled),
         other => Err(Error::Protocol(format!("unknown scan state {other}"))),
     }
+}
+
+pub fn poll(session: &LoginSession) -> Result<LoginStatus> {
+    let mut cookies = session.cookies.clone();
+    poll_with_cookies(session, &mut cookies)
+}
+
+/// Fetches one login page with a single cookie jar across every redirect hop.
+///
+/// The reference uses one `http.Client` with a `Jar` from the QR page through
+/// the long poll and the callback. Capturing every hop's `Set-Cookie` here is
+/// what keeps that context available to a resumed pending login.
+fn fetch_with_jar(
+    url: &str,
+    timeout: Duration,
+    user_agent: &str,
+    cookies: &[(String, String)],
+) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    let agent = agent_no_redirects(timeout)?;
+    fetch_with_jar_agent(url, user_agent, cookies, &agent)
+}
+
+fn fetch_with_jar_agent(
+    url: &str,
+    user_agent: &str,
+    cookies: &[(String, String)],
+    agent: &ureq::Agent,
+) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    use std::io::Read as _;
+
+    let mut jar = cookies.to_vec();
+    let mut current = url.to_owned();
+    for _ in 0..10 {
+        let mut request = agent.get(&current).set("User-Agent", user_agent);
+        if !jar.is_empty() {
+            request = request.set("Cookie", &crate::ual::cookie_jar(&jar));
+        }
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, _)) => {
+                return Err(Error::Network(format!("HTTP {status}")));
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(Error::Network(format!(
+                    "the login page request failed: {}",
+                    transport.message().unwrap_or("transport error")
+                )));
+            }
+        };
+        let set_cookies: Vec<String> = response
+            .all("set-cookie")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for header in &set_cookies {
+            if !has_cookie_domain(header) {
+                // A host-only cookie from the QR page is invisible to the
+                // callback on a different host, just like in the Go jar.
+                continue;
+            }
+            if let Some((name, value)) = crate::ual::split_cookie(header) {
+                crate::ual::set_cookie(&mut jar, name, value);
+            }
+        }
+        let location = response.header("location").unwrap_or_default().to_owned();
+        let mut bytes = Vec::new();
+        let _ = response.into_reader().read_to_end(&mut bytes);
+        if location.is_empty() {
+            return Ok((bytes, jar));
+        }
+        current = if location.starts_with("http://") || location.starts_with("https://") {
+            location
+        } else if location.starts_with('/') {
+            let scheme_end = current.find("://").unwrap_or(0);
+            let host_end = current[scheme_end + 3..]
+                .find('/')
+                .map(|index| scheme_end + 3 + index)
+                .unwrap_or(current.len());
+            format!("{}{}", &current[..host_end], location)
+        } else {
+            format!("{current}/{location}")
+        };
+    }
+    Err(Error::Protocol("too many login page redirects".to_owned()))
 }
 
 /// Device identity persisted on a subscribe-backed login session.
@@ -421,6 +522,13 @@ fn parse_poll(text: &str) -> Result<PollAnswer> {
         "the scan state was not understood: {}",
         text.chars().take(120).collect::<String>()
     )))
+}
+
+fn has_cookie_domain(header: &str) -> bool {
+    header
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim_start().to_ascii_lowercase().starts_with("domain="))
 }
 
 /// Pulls the login uuid out of the QR page.
@@ -584,6 +692,7 @@ mod tests {
             product: Channel::Appstore,
             client_guid: String::new(),
             identity: ClientIdentity::default(),
+            cookies: Vec::new(),
             started_at: now() - 60,
             expires_in: 240,
         };
@@ -652,6 +761,7 @@ mod tests {
             product: Channel::Appstore,
             client_guid: String::new(),
             identity: identity.clone(),
+            cookies: Vec::new(),
             started_at: now(),
             expires_in: QR_LIFETIME,
         };
@@ -698,5 +808,49 @@ mod tests {
             matches!(first, LoginStatus::Waiting | LoginStatus::Scanned),
             "an untouched QR must be waiting, got {first:?}"
         );
+    }
+
+    #[test]
+    fn the_login_jar_carries_cookies_between_requests() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for with_cookie in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 4096];
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buffer[..count]).into_owned();
+                if with_cookie {
+                    assert!(
+                        raw.to_ascii_lowercase().contains("cookie: uuid=qr-session"),
+                        "{raw}"
+                    );
+                }
+                recorder.lock().unwrap().push(raw);
+                let body = if with_cookie { "second" } else { "first" };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: uuid=QR-SESSION; Domain=.qq.com; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let agent = agent_no_redirects_direct(Duration::from_secs(5)).unwrap();
+        let (first, jar) = fetch_with_jar_agent(&url, "Mozilla/5.0", &[], &agent).unwrap();
+        assert_eq!(String::from_utf8_lossy(&first), "first");
+        assert_eq!(
+            jar,
+            vec![("uuid".to_owned(), "QR-SESSION".to_owned())]
+        );
+        let (second, _) = fetch_with_jar_agent(&url, "Mozilla/5.0", &jar, &agent).unwrap();
+        assert_eq!(String::from_utf8_lossy(&second), "second");
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

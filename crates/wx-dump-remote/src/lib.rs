@@ -328,9 +328,30 @@ impl Remote {
         Ok(session)
     }
 
-    /// Fetches the QR bitmap for a session as bytes.
+    /// Fetches the QR bitmap with the session's cookie jar.
     pub fn qr_image(&self, session: &LoginSession) -> Result<Vec<u8>> {
-        oauth::image(&session.qr_url)
+        let (bytes, cookies) = oauth::image_with_cookies(&session.qr_url, &session.cookies)?;
+        self.remember_session_cookies(session, &cookies);
+        Ok(bytes)
+    }
+
+    /// Keeps the shared QR cookie jar in the resumable pending session.
+    fn remember_session_cookies(&self, session: &LoginSession, cookies: &[(String, String)]) {
+        if cookies == session.cookies.as_slice() {
+            return;
+        }
+        if self
+            .store
+            .pending()
+            .unwrap_or_default()
+            .iter()
+            .all(|pending| pending.session_id != session.session_id)
+        {
+            return;
+        }
+        let mut updated = session.clone();
+        updated.cookies = cookies.to_vec();
+        let _ = self.store.remember_pending(&updated);
     }
 
     /// Polls the pending login a window remembers by id.
@@ -357,13 +378,17 @@ impl Remote {
         // as well, because a resumed pending login may be polled by a new
         // process after the issuing process exited.
         oauth::ensure_session_subscribe(session)?;
-        let status = oauth::poll(session)?;
+        let mut cookies = session.cookies.clone();
+        let status = oauth::poll_with_cookies(session, &mut cookies)?;
+        self.remember_session_cookies(session, &cookies);
+        let mut scanned = session.clone();
+        scanned.cookies = cookies;
         if let LoginStatus::Authorized { code, .. } = &status {
             // Close the race between the long poll returning and the hand-back:
             // re-check/reconnect right before exchanging the code, and keep the
             // connection open until the exchange finishes.
-            let result = match oauth::ensure_session_subscribe(session) {
-                Ok(()) => self.finalize_login(session, code),
+            let result = match oauth::ensure_session_subscribe(&scanned) {
+                Ok(()) => self.finalize_login(&scanned, code),
                 Err(err) => Err(err),
             };
             // The scan is spent either way; swallowing the failure would show "logged in"

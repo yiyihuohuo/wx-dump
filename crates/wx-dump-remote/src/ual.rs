@@ -56,9 +56,14 @@ pub struct UserProfile {
 ///   7200 seconds and `logintype` to `WX`;
 /// * the device identity is persisted on the credentials (`device_guid`,
 ///   `device_qimei36`) so later re-authorisations can reuse it.
-pub fn exchange_code(code: &str, state: &str, identity: &ClientIdentity) -> Result<Credentials> {
+pub fn exchange_code(
+    code: &str,
+    state: &str,
+    identity: &ClientIdentity,
+    session_cookies: &[(String, String)],
+) -> Result<Credentials> {
     let agent = agent_no_redirects(Duration::from_secs(20))?;
-    exchange_code_with(code, state, identity, BASE_URL, agent)
+    exchange_code_with_cookies(code, state, identity, BASE_URL, agent, session_cookies)
 }
 
 /// Exchanges against an explicit base and agent; tests use a loopback server
@@ -70,13 +75,28 @@ fn exchange_code_with(
     base: &str,
     agent: ureq::Agent,
 ) -> Result<Credentials> {
+    exchange_code_with_cookies(code, state, identity, base, agent, &[])
+}
+
+fn exchange_code_with_cookies(
+    code: &str,
+    state: &str,
+    identity: &ClientIdentity,
+    base: &str,
+    agent: ureq::Agent,
+    session_cookies: &[(String, String)],
+) -> Result<Credentials> {
     let mut credentials = Credentials {
         login_type: "WX".to_owned(),
         ..Credentials::default()
     };
     let identity = identity.resolved(state);
     let guid = identity.guid.clone();
-    let mut cookies: Vec<(String, String)> = identity.cookies();
+    let device_cookies = identity.cookies();
+    // The reference adds the device cookies to the request and also sends
+    // whatever the shared session jar collected from the QR page and poll.
+    let mut jar: Vec<(String, String)> = session_cookies.to_vec();
+    let mut recorded_cookies: Vec<(String, String)> = Vec::new();
     let mut redirected = false;
     let mut url = format!(
         "{base}{PATH_OAUTH}?code={}&login_type=WX&state={}",
@@ -85,14 +105,13 @@ fn exchange_code_with(
     );
 
     for _ in 0..10 {
-        let jar = cookie_jar(&cookies);
-        let mut request = agent
+        let mut hop_cookies = device_cookies.clone();
+        hop_cookies.extend(jar.iter().cloned());
+        let request = agent
             .get(&url)
             .set("User-Agent", YYB_USER_AGENT)
-            .set("Referer", "https://open.weixin.qq.com/");
-        if !jar.is_empty() {
-            request = request.set("Cookie", &jar);
-        }
+            .set("Referer", "https://open.weixin.qq.com/")
+            .set("Cookie", &cookie_jar(&hop_cookies));
         let response = match request.call() {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
@@ -111,7 +130,10 @@ fn exchange_code_with(
         for cookie in response.all("set-cookie") {
             if let Some((name, value)) = split_cookie(cookie) {
                 absorb(&mut credentials, &name, &value);
-                set_cookie(&mut cookies, name, value);
+                recorded_cookies.push((name.clone(), value.clone()));
+                if has_cookie_domain(cookie) {
+                    set_cookie(&mut jar, name, value);
+                }
             }
         }
         let location = response.header("location").unwrap_or_default().to_owned();
@@ -128,7 +150,10 @@ fn exchange_code_with(
     }
 
     // The jar is authoritative: some hops set the same cookie twice or on a redirect.
-    for (name, value) in &cookies {
+    for (name, value) in &jar {
+        absorb(&mut credentials, name, value);
+    }
+    for (name, value) in &recorded_cookies {
         absorb(&mut credentials, name, value);
     }
     if credentials.open_id.is_empty() || credentials.access_token.is_empty() {
@@ -136,7 +161,7 @@ fn exchange_code_with(
             "the OAuth callback did not set the required cookies".to_owned(),
         ));
     }
-    let expires_in = cookies
+    let expires_in = jar
         .iter()
         .find(|(name, _)| name == "expires_in")
         .and_then(|(_, value)| value.trim().parse::<i64>().ok())
@@ -147,7 +172,11 @@ fn exchange_code_with(
     credentials.login_type = normalize_login_type(&credentials.login_type);
     credentials.device_guid = identity.guid.clone();
     credentials.device_qimei36 = identity.qimei36.clone();
-    credentials.cookies = cookies;
+    credentials.cookies = {
+        let mut all = device_cookies;
+        all.extend(jar);
+        all
+    };
     Ok(credentials)
 }
 
@@ -607,6 +636,13 @@ fn normalize_login_type(value: &str) -> String {
     } else {
         normalized
     }
+}
+
+fn has_cookie_domain(header: &str) -> bool {
+    header
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim_start().to_ascii_lowercase().starts_with("domain="))
 }
 
 fn redact_credentials(message: &str, credentials: &Credentials) -> String {
@@ -1269,5 +1305,34 @@ mod tests {
         assert!(!text.contains("AT-secret"), "{text}");
         assert!(!text.contains("RT-secret"), "{text}");
         assert!(!text.contains("OW"), "{text}");
+    }
+
+    #[test]
+    fn the_exchange_carries_the_session_cookie_jar() {
+        let response = "HTTP/1.1 200 OK\r\nSet-Cookie: accesstoken=TOKEN\r\nSet-Cookie: openid=OW\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        let (base, seen, handle) = serve(vec![response]);
+        let identity = test_identity();
+        let agent = crate::oauth::agent_no_redirects_direct(Duration::from_secs(5)).unwrap();
+        let jar = vec![("uuid".to_owned(), "QR-SESSION".to_owned())];
+        let credentials = exchange_code_with_cookies(
+            "CODE",
+            &identity.guid,
+            &identity,
+            &base,
+            agent,
+            &jar,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.open_id, "OW");
+        let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(
+            request.contains(&format!(
+                "cookie: guid={}; qimei36={}; uuid=qr-session",
+                identity.guid.to_ascii_lowercase(),
+                identity.qimei36.to_ascii_lowercase()
+            )),
+            "{request}"
+        );
     }
 }

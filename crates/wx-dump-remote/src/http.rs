@@ -110,22 +110,7 @@ fn fetch_once(
     Ok(bytes)
 }
 
-pub(crate) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    get_with_user_agent(url, timeout, USER_AGENT)
-}
-
-/// Fetches a URL as the desktop client, so the page tailors its markup to the
-/// same client that will later hand the scan back.
-pub(crate) fn get_with_user_agent(
-    url: &str,
-    timeout: Duration,
-    user_agent: &str,
-) -> Result<Vec<u8>> {
-    fetch_with_proxy(url, timeout, user_agent, proxy_from_env().as_deref())
-}
-
-/// Page and bitmap fetches are idempotent, so an unreachable proxy may fall
-/// back to a direct connection. The code exchange deliberately does not use it.
+/// Fetches a URL with an explicit proxy configuration.
 pub(crate) fn fetch_with_proxy(
     url: &str,
     timeout: Duration,

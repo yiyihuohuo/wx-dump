@@ -635,6 +635,7 @@ mod tests {
             product: Default::default(),
             client_guid: String::new(),
             identity: Default::default(),
+            cookies: Vec::new(),
             started_at: 10,
             expires_in: 240,
         };
@@ -663,6 +664,7 @@ mod tests {
             product: Default::default(),
             client_guid: String::new(),
             identity,
+            cookies: Vec::new(),
             started_at: 10,
             expires_in: 240,
         };

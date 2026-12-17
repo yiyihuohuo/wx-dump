@@ -58,7 +58,8 @@ pub(crate) fn exchange(code: &str, session: &LoginSession) -> Result<Credentials
         session.client_guid.trim()
     };
     let qimei36 = session.identity.qimei36.trim();
-    let mut credentials = exchange_at(BASE_URL, code, &session.state, guid, qimei36, agent)?;
+    let mut credentials =
+        exchange_at_with_cookies(BASE_URL, code, &session.state, guid, qimei36, agent, &session.cookies)?;
     credentials.device_guid = guid.to_owned();
     credentials.device_qimei36 = qimei36.to_owned();
     Ok(credentials)
@@ -72,6 +73,20 @@ fn exchange_at(
     guid: &str,
     qimei36: &str,
     agent: ureq::Agent,
+) -> Result<Credentials> {
+    exchange_at_with_cookies(base, code, state, guid, qimei36, agent, &[])
+}
+
+/// The session jar from the QR page and long poll travels with the hand-back,
+/// exactly like the reference client's shared HTTP client.
+fn exchange_at_with_cookies(
+    base: &str,
+    code: &str,
+    state: &str,
+    guid: &str,
+    qimei36: &str,
+    agent: ureq::Agent,
+    session_cookies: &[(String, String)],
 ) -> Result<Credentials> {
     if code.trim().is_empty() {
         return Err(Error::InvalidArgument(
@@ -95,7 +110,7 @@ fn exchange_at(
         provider: Channel::GameAssist,
         ..Credentials::default()
     };
-    let mut jar: Vec<(String, String)> = Vec::new();
+    let mut jar: Vec<(String, String)> = session_cookies.to_vec();
     let mut recorded_cookies: Vec<(String, String)> = Vec::new();
     let mut body = String::new();
     let mut hops = 0usize;
@@ -163,7 +178,9 @@ fn exchange_at(
         for cookie in cookies {
             if let Some((name, value)) = ual::split_cookie(&cookie) {
                 recorded_cookies.push((name.clone(), value.clone()));
-                ual::set_cookie(&mut jar, name, value);
+                if has_cookie_domain(&cookie) {
+                    ual::set_cookie(&mut jar, name, value);
+                }
             }
         }
         let location = response.header("location").unwrap_or_default().to_owned();
@@ -804,6 +821,13 @@ fn unquote_js(value: &str) -> String {
     out
 }
 
+fn has_cookie_domain(header: &str) -> bool {
+    header
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim_start().to_ascii_lowercase().starts_with("domain="))
+}
+
 fn normalize_login_type(value: &str) -> String {
     value.trim().to_ascii_uppercase()
 }
@@ -959,7 +983,7 @@ mod tests {
 
     #[test]
     fn credential_cookies_are_harvested_across_redirects() {
-        let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Path=/\r\nSet-Cookie: accesstoken=at2; Path=/\r\nSet-Cookie: refreshtoken=rt2; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Path=/\r\nSet-Cookie: expires_in=3600; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let first = b"HTTP/1.1 302 Found\r\nLocation: /login_result.html\r\nSet-Cookie: openid=ow2; Domain=.qq.com; Path=/\r\nSet-Cookie: accesstoken=at2; Domain=.qq.com; Path=/\r\nSet-Cookie: refreshtoken=rt2; Domain=.qq.com; Path=/\r\nSet-Cookie: scope=snsapi_login%2Csnsapi_runtime_pcsdk; Domain=.qq.com; Path=/\r\nSet-Cookie: expires_in=3600; Domain=.qq.com; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
         let second = answer("200 OK", "text/html", b"<html>done</html>");
         let (base, seen, handle) = serve(vec![first, second]);
         let credentials = exchange_at(&base, "CODE", "12.5", "", "", agent()).unwrap();
@@ -1396,5 +1420,26 @@ mod tests {
         let profile = hydrate_at(&base, &mut fallback).unwrap();
         handle.join().unwrap();
         assert_eq!(profile.nick_name, "本地昵称");
+    }
+
+    #[test]
+    fn the_exchange_carries_the_session_cookie_jar() {
+        let body = r#"{"code":0,"userInfo":{"openId":"ow-jar","accessToken":"at-jar","refreshToken":"rt-jar","scope":"snsapi_login,snsapi_runtime_pcsdk"}}"#;
+        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
+        let guid = "aaaaaaaa000040008000000000000001";
+        let qimei = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let jar = vec![("uuid".to_owned(), "QR-SESSION".to_owned())];
+        let credentials =
+            exchange_at_with_cookies(&base, "CODE", "12.34", guid, qimei, agent(), &jar).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.open_id, "ow-jar");
+        assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
+        let request = text(&seen, 0).to_ascii_lowercase();
+        assert!(
+            request.contains(&format!(
+                "cookie: guid={guid}; syzs_guid={guid}; pcyyb_guid={guid}; qimei36={qimei}; uuid=qr-session"
+            )),
+            "{request}"
+        );
     }
 }
