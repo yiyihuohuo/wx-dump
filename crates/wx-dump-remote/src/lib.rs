@@ -103,31 +103,30 @@ fn keepalive_clear_retry(key: &str) {
     retries.remove(key);
 }
 
-/// When to try a failed account again.
-///
-/// A rejection that arrives with time left on the credential is worth retrying
-/// soon; once the window has closed, retrying every tick only repeats a refused
-/// request upstream. Transport failures get the plain five-minute backoff.
-fn keepalive_retry_delay(err: &Error, deadline: i64, now: i64) -> i64 {
-    if !matches!(err, Error::Upstream(_)) {
+/// When to try a failed account again, mirroring the reference
+/// `keepAliveFailureBackoff`: PC Manager always waits the 5-minute window; once
+/// the token's lifetime has lapsed, retry every 15 minutes; otherwise stay
+/// below half the remaining lifetime with a 15s margin (bounded to 30s..5m).
+fn keepalive_retry_delay(provider: Channel, _err: &Error, deadline: i64, now: i64) -> i64 {
+    if provider == Channel::Pcmgr {
         return 300;
     }
     let remaining = deadline - now;
     if remaining <= 0 {
         return 900;
     }
-    (remaining / 2).clamp(30, 300)
+    (remaining / 2 - 15).clamp(30, 300)
 }
 
 fn keepalive_retry_at_after(err: &Error, account: &Account) -> i64 {
     let now = store::now();
-    let deadline = account
+    let (provider, deadline) = account
         .session
         .as_ref()
         .and_then(|session| session.credentials.as_ref())
-        .map(|credentials| channel::deadline(credentials.provider, credentials))
-        .unwrap_or(0);
-    now + keepalive_retry_delay(err, deadline, now)
+        .map(|credentials| (credentials.provider, channel::deadline(credentials.provider, credentials)))
+        .unwrap_or((account.provider, 0));
+    now + keepalive_retry_delay(provider, err, deadline, now)
 }
 
 /// Whether the service said the credentials themselves are dead.
@@ -146,8 +145,19 @@ fn definitive_credential_failure(err: &Error) -> bool {
     {
         return true;
     }
-    let refresh_token =
-        text.contains("refresh token") || text.contains("refresh_token") || text.contains("刷新");
+    if text.contains("40188") && text.contains("invalid scope") {
+        return true;
+    }
+    if ["relogin", "re login", "重新登录", "重新授权"]
+        .iter()
+        .any(|word| text.contains(word))
+    {
+        return true;
+    }
+    let refresh_token = text.contains("refresh token")
+        || text.contains("refresh_token")
+        || text.contains("refreshtoken")
+        || text.contains("刷新");
     let invalid = ["invalid", "expired", "expire", "无效", "过期", "失效"]
         .iter()
         .any(|word| text.contains(word));
@@ -1117,14 +1127,20 @@ mod tests {
     #[test]
     fn retry_delay_shortens_as_the_deadline_closes() {
         let upstream = Error::Upstream("refused".to_owned());
-        assert_eq!(keepalive_retry_delay(&upstream, 1_000, 0), 300);
-        assert_eq!(keepalive_retry_delay(&upstream, 200, 0), 100);
-        assert_eq!(keepalive_retry_delay(&upstream, 10, 0), 30);
-        assert_eq!(keepalive_retry_delay(&upstream, 0, 0), 900);
+        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 1_000, 0), 300);
+        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 200, 0), 85);
+        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 10, 0), 30);
+        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 0, 0), 900);
         assert_eq!(
-            keepalive_retry_delay(&Error::Network("timeout".to_owned()), 0, 0),
-            300
+            keepalive_retry_delay(
+                Channel::Appstore,
+                &Error::Network("timeout".to_owned()),
+                0,
+                0
+            ),
+            900
         );
+        assert_eq!(keepalive_retry_delay(Channel::Pcmgr, &upstream, 0, 0), 300);
     }
 
     #[test]

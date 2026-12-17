@@ -147,13 +147,13 @@ fn start_keepalive_task(state: state::AppState) {
     std::thread::spawn(move || {
         tracing::info!(target: "wx-dump::server", interval = seconds, ahead, "account keepalive started");
         loop {
-            std::thread::sleep(Duration::from_secs(seconds as u64));
             let remote = match wx_dump_remote::Remote::open() {
                 Ok(remote) => remote,
                 Err(err) => {
                     state
                         .events
                         .publish("warn", format!("keepalive store error: {err}"));
+                    std::thread::sleep(Duration::from_secs(seconds as u64));
                     continue;
                 }
             };
@@ -175,6 +175,7 @@ fn start_keepalive_task(state: state::AppState) {
                     format!("keepalive checked {ok}, failed {failed}: {first_error}"),
                 );
             }
+            std::thread::sleep(Duration::from_secs(seconds as u64));
         }
     });
 }
