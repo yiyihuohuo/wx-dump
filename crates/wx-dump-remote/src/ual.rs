@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use md5::Digest as _;
-use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::oauth::{agent, agent_no_redirects, ClientIdentity, YYB_USER_AGENT};
@@ -27,8 +27,10 @@ const PATH_OAUTH: &str = "/pc_yyb/pcyyb_oauth";
 const PATH_USER_INFO: &str = "/pc_yyb/pcyyb_get_user_info";
 /// Signed login-buffer endpoint.
 const PATH_LOGIN_BUFFER: &str = "/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth";
-/// Signed token-refresh endpoint.
+/// Signed token-refresh endpoint (source mode / default QR business).
 const PATH_REFRESH_TOKEN: &str = "/pc_yyb/pcyyb_refresh_token";
+/// Signed token-refresh endpoint (legacy `_auth` business, upstream default).
+const PATH_REFRESH_AUTH: &str = "/pc_yyb_auth/pcyyb_refresh_token_auth";
 /// Session keepalive endpoint.
 const PATH_CHECK_LOGIN: &str = "/pc_yyb/pcyyb_check_login";
 
@@ -73,12 +75,13 @@ fn exchange_code_with(
         ..Credentials::default()
     };
     let identity = identity.resolved(state);
+    let guid = identity.guid.clone();
     let mut cookies: Vec<(String, String)> = identity.cookies();
     let mut redirected = false;
     let mut url = format!(
         "{base}{PATH_OAUTH}?code={}&login_type=WX&state={}",
         encode(code),
-        encode(state)
+        encode(&guid)
     );
 
     for _ in 0..10 {
@@ -141,9 +144,7 @@ fn exchange_code_with(
         .unwrap_or(7200);
     credentials.expires_in = expires_in;
     credentials.expires_at = crate::store::now() + expires_in;
-    if credentials.login_type.is_empty() {
-        credentials.login_type = "WX".to_owned();
-    }
+    credentials.login_type = normalize_login_type(&credentials.login_type);
     credentials.device_guid = identity.guid.clone();
     credentials.device_qimei36 = identity.qimei36.clone();
     credentials.cookies = cookies;
@@ -235,25 +236,20 @@ fn redact_query_values(text: &str) -> String {
 }
 
 /// Fetches the profile behind a token set.
-pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
-    #[derive(Deserialize)]
-    struct Answer {
-        #[serde(default)]
-        ret: i64,
-        #[serde(default)]
-        code: i64,
-        #[serde(default)]
-        nick_name: String,
-        #[serde(default)]
-        head_img_url: String,
-        #[serde(default)]
-        open_id: String,
-    }
-
+///
+/// Mirrors the reference `FetchUserInfo` for the App Store business: the
+/// response is consumed as a plain JSON map (a business `code` is not treated
+/// as a transport error here), the nickname comes only from `nick_name`, and
+/// the avatar is the first non-empty URL among the four legacy keys.
+fn user_profile_at(
+    base: &str,
+    credentials: &Credentials,
+    agent: &ureq::Agent,
+) -> Result<UserProfile> {
     let (timestamp, nonce, signature) = sign_with_key("", "");
     let request_id = rand::Rng::gen_range(&mut rand::rngs::OsRng, 1000..10_000).to_string();
-    let body = agent(Duration::from_secs(20))?
-        .get(&format!("{BASE_URL}{PATH_USER_INFO}"))
+    let response = agent
+        .get(&format!("{base}{PATH_USER_INFO}"))
         .set("Accept", "application/json")
         .set("Ual-Access-Businessid", "pc_yyb")
         .set("Ual-Access-Timestamp", &timestamp)
@@ -265,91 +261,147 @@ pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
         .set("Ual-Access-Guid", "web")
         .set("Ual-Access-Requestid", &request_id)
         .call()
-        .map_err(|err| Error::Network(format!("the profile request failed: {err}")))?;
-    let answer: Answer = serde_json::from_reader(body.into_reader())
+        .map_err(map_http_failure("the profile request"))?;
+    let value: Value = serde_json::from_reader(response.into_reader())
         .map_err(|err| Error::Protocol(format!("the profile answer is malformed: {err}")))?;
-    if answer.ret != 0 || answer.code != 0 {
-        return Err(Error::Upstream(format!(
-            "the profile request was refused (ret {}, code {})",
-            answer.ret, answer.code
-        )));
-    }
     Ok(UserProfile {
-        nick_name: answer.nick_name,
-        avatar: answer.head_img_url,
-        open_id: answer.open_id,
+        nick_name: string_field(&value, &["nick_name"]),
+        avatar: string_field(&value, &["head_img_url", "head_url", "headimgurl", "avatar"]),
+        open_id: string_field(&value, &["openid", "open_id"]),
     })
 }
 
-/// Runs the keepalive the reference client uses, updating tokens through cookies or body.
-pub fn check_login(credentials: &mut Credentials) -> Result<()> {
-    renew(BASE_URL, PATH_CHECK_LOGIN, "pc_yyb", "", credentials, true)
+pub fn user_profile(credentials: &Credentials) -> Result<UserProfile> {
+    let agent = agent(Duration::from_secs(20))?;
+    user_profile_at(BASE_URL, credentials, &agent)
 }
 
-/// Mints a fresh access token from the refresh token, updating `credentials` in place.
+/// Mirrors `LoginBufferClient.RefreshCredentials` for the default QR App Store
+/// business: `POST /pc_yyb/pcyyb_refresh_token` under `pc_yyb` with an empty
+/// signing key, falling back to one check-login probe on a `-109` wrapper.
 pub fn refresh_token(credentials: &mut Credentials) -> Result<()> {
-    renew(
-        BASE_URL,
-        PATH_REFRESH_TOKEN,
-        "pc_yyb",
-        "",
-        credentials,
-        false,
-    )
+    let agent = agent(Duration::from_secs(20))?;
+    refresh_at(BASE_URL, credentials, &agent)
 }
 
-/// Renews or checks one token set against a signed endpoint.
-///
-/// The App Store and GameAssist renewal chains differ only in endpoint, business
-/// id and signing key, so both go through this one implementation.
-///
-/// `preserve_deadline` keeps the absolute deadline when the answer omits a
-/// lifetime (`check_login` semantics); otherwise a stale deadline is replaced by
-/// the ordinary two-hour window.
-pub(crate) fn renew(
+fn refresh_at(base: &str, credentials: &mut Credentials, agent: &ureq::Agent) -> Result<()> {
+    // Upstream defaults to the historical `_auth` route for App Store QR
+    // credentials; YYB_APPSTORE_REFRESH_MODE=source switches to the main route.
+    let mode = std::env::var("YYB_APPSTORE_REFRESH_MODE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    refresh_at_mode(base, credentials, agent, mode != "source")
+}
+
+fn refresh_at_mode(
+    base: &str,
+    credentials: &mut Credentials,
+    agent: &ureq::Agent,
+    legacy_auth: bool,
+) -> Result<()> {
+    let original = credentials.clone();
+    let (path, business, key) = if legacy_auth {
+        (PATH_REFRESH_AUTH, "pc_yyb_auth", ACCESS_KEY)
+    } else {
+        (PATH_REFRESH_TOKEN, "pc_yyb", "")
+    };
+    match request_credentials_at(base, path, business, key, &original, agent) {
+        Ok(refreshed) => {
+            *credentials = refreshed;
+            Ok(())
+        }
+        Err(rejected @ RefreshFailure::Rejected { code: -109, .. }) => {
+            match request_credentials_at(base, PATH_CHECK_LOGIN, "pc_yyb", "", &original, agent) {
+                Ok(checked) => {
+                    *credentials = checked;
+                    Ok(())
+                }
+                Err(check_err) => Err(Error::Upstream(format!(
+                    "{}; check login: {}",
+                    rejected.describe(),
+                    check_err.describe()
+                ))),
+            }
+        }
+        Err(err) => Err(err.into_error()),
+    }
+}
+
+/// Mirrors `LoginBufferClient.CheckLogin` for the App Store business.
+pub fn check_login(credentials: &mut Credentials) -> Result<()> {
+    let agent = agent(Duration::from_secs(20))?;
+    check_login_at(BASE_URL, credentials, &agent)
+}
+
+fn check_login_at(
+    base: &str,
+    credentials: &mut Credentials,
+    agent: &ureq::Agent,
+) -> Result<()> {
+    match request_credentials_at(base, PATH_CHECK_LOGIN, "pc_yyb", "", credentials, agent) {
+        Ok(checked) => {
+            *credentials = checked;
+            Ok(())
+        }
+        Err(err) => Err(err.into_error()),
+    }
+}
+
+#[derive(Debug)]
+enum RefreshFailure {
+    Rejected { code: i64, message: String },
+    Other(Error),
+}
+
+impl RefreshFailure {
+    fn describe(&self) -> String {
+        match self {
+            Self::Rejected { code, message } => {
+                format!("refresh failed: code={code} msg={message}")
+            }
+            Self::Other(err) => err.to_string(),
+        }
+    }
+
+    fn into_error(self) -> Error {
+        match self {
+            Self::Rejected { code, message } => {
+                Error::Upstream(format!("refresh failed: code={code} msg={message}"))
+            }
+            Self::Other(err) => err,
+        }
+    }
+}
+
+/// Mirrors `LoginBufferClient.requestCredentials`: signed camelCase
+/// `userInfo` envelope, strict integer `code`, snake_case/camelCase reply
+/// fields, and the App Store token/lifetime rules.
+fn request_credentials_at(
     base: &str,
     path: &str,
     business: &str,
     key: &str,
-    credentials: &mut Credentials,
-    preserve_deadline: bool,
-) -> Result<()> {
-    #[derive(Default, Deserialize)]
-    struct UserInfo {
-        #[serde(default)]
-        access_token: String,
-        #[serde(default, alias = "accessToken")]
-        refresh_token: String,
-        #[serde(default, alias = "openId")]
-        open_id: String,
-        #[serde(default, deserialize_with = "deserialize_flexible_i64")]
-        expires_in: i64,
+    credentials: &Credentials,
+    agent: &ureq::Agent,
+) -> std::result::Result<Credentials, RefreshFailure> {
+    if credentials.refresh_token.is_empty() {
+        return Err(RefreshFailure::Other(Error::Upstream(
+            "missing refresh token".to_owned(),
+        )));
     }
-    #[derive(Deserialize)]
-    struct Answer {
-        #[serde(default)]
-        ret: i64,
-        #[serde(default)]
-        code: i64,
-        #[serde(default, alias = "userInfo")]
-        user_info: Option<UserInfo>,
-        #[serde(default, alias = "userInfoCamel")]
-        user_info_camel: Option<UserInfo>,
-    }
-
+    let expected_login_type = normalize_login_type(&credentials.login_type);
     let body = serde_json::json!({
         "userInfo": {
             "openId": credentials.open_id,
             "refreshToken": credentials.refresh_token,
             "accessToken": credentials.access_token,
-            "loginType": credentials.login_type,
+            "loginType": expected_login_type,
         }
-    });
-    let body = serde_json::to_string(&body).map_err(|err| {
-        Error::Protocol(format!("the renewal request could not be encoded: {err}"))
-    })?;
+    })
+    .to_string();
     let (timestamp, nonce, signature) = sign_with_key(&body, key);
-    let response = agent(Duration::from_secs(20))?
+    let response = agent
         .post(&format!("{base}{path}"))
         .set("Accept", "application/json")
         .set("Content-Type", "application/json")
@@ -358,45 +410,76 @@ pub(crate) fn renew(
         .set("Ual-Access-Nonce", &nonce)
         .set("Ual-Access-Signature", &signature)
         .send_string(&body)
-        .map_err(|err| Error::Network(format!("the renewal request failed: {err}")))?;
-    // A refused refresh answers with a null user_info; a successful one may still hand
-    // the new token over through cookies. The check-login answer is the one the reference
-    // client reads whole, so it absorbs every credential cookie it sets.
-    if preserve_deadline {
-        absorb_cookies(credentials, &response);
-    } else {
-        for cookie in response.all("set-cookie") {
-            if let Some((name, value)) = split_cookie(cookie) {
-                if name == "accesstoken" {
-                    credentials.access_token = value;
-                }
-            }
-        }
+        .map_err(map_http_failure("the renewal request"))
+        .map_err(RefreshFailure::Other)?;
+    let value: Value = serde_json::from_reader(response.into_reader())
+        .map_err(|err| {
+            RefreshFailure::Other(Error::Protocol(format!(
+                "the renewal answer is malformed: {err}"
+            )))
+        })?;
+    let Some(code) = parse_code(&value) else {
+        return Err(RefreshFailure::Other(Error::Protocol(
+            "credential response code must be an integer".to_owned(),
+        )));
+    };
+    if code != 0 {
+        let message = redact_credentials(
+            &value
+                .get("msg")
+                .map(display_value)
+                .unwrap_or_default(),
+            credentials,
+        );
+        return Err(RefreshFailure::Rejected { code, message });
     }
-    let answer: Answer = serde_json::from_reader(response.into_reader())
-        .map_err(|err| Error::Protocol(format!("the renewal answer is malformed: {err}")))?;
-    if answer.ret != 0 || answer.code != 0 {
-        return Err(Error::Upstream(format!(
-            "the renewal was refused (ret {}, code {})",
-            answer.ret, answer.code
+    let info = match value.get("user_info") {
+        Some(Value::Object(map)) => map,
+        _ => match value.get("userInfo") {
+            Some(Value::Object(map)) => map,
+            _ => return Err(RefreshFailure::Other(Error::Protocol(
+                "refresh response missing access_token".to_owned(),
+            ))),
+        },
+    };
+    let info_value = Value::Object(info.clone());
+    let open_id = string_field(&info_value, &["open_id", "openId"]);
+    if !open_id.is_empty() && open_id != credentials.open_id {
+        return Err(RefreshFailure::Other(Error::Protocol(
+            "credential response account mismatch".to_owned(),
         )));
     }
-    // The syzs endpoints answer in camelCase, so either envelope may be the one.
-    let info = answer.user_info.or(answer.user_info_camel);
-    let expires_in = info.as_ref().map(|info| info.expires_in).unwrap_or(0);
-    if let Some(user_info) = info {
-        if !user_info.access_token.is_empty() {
-            credentials.access_token = user_info.access_token;
-        }
-        if !user_info.refresh_token.is_empty() {
-            credentials.refresh_token = user_info.refresh_token;
-        }
-        if !user_info.open_id.is_empty() {
-            credentials.open_id = user_info.open_id;
-        }
+    let login_type = string_field(&info_value, &["login_type", "loginType"]);
+    if !login_type.is_empty()
+        && !login_type.eq_ignore_ascii_case(&expected_login_type)
+    {
+        return Err(RefreshFailure::Other(Error::Protocol(
+            "credential response login type mismatch".to_owned(),
+        )));
     }
-    record_credential_expiry(credentials, expires_in, preserve_deadline);
-    Ok(())
+    let reported_expires = first_i64(&info_value, &["expires_in", "expiresIn"]);
+    let expires_in = if reported_expires > 0 {
+        reported_expires
+    } else {
+        7200
+    };
+    let mut refreshed = credentials.clone();
+    refreshed.login_type = expected_login_type;
+    refreshed.access_token = string_field(&info_value, &["access_token", "accessToken"]);
+    let new_refresh = string_field(&info_value, &["refresh_token", "refreshToken"]);
+    if !new_refresh.is_empty() && new_refresh != refreshed.refresh_token {
+        refreshed.refresh_token = new_refresh;
+    }
+    let now = crate::store::now();
+    refreshed.expires_in = expires_in;
+    refreshed.expires_at = now + expires_in;
+    refreshed.refreshed_at = now;
+    if refreshed.access_token.is_empty() {
+        return Err(RefreshFailure::Other(Error::Protocol(
+            "refresh response missing access_token".to_owned(),
+        )));
+    }
+    Ok(refreshed)
 }
 
 /// Mints the one-time buffer the iLink handshake needs.
@@ -410,33 +493,6 @@ pub fn login_buffer(_device_key: &str, credentials: &Credentials) -> Result<Stri
 }
 
 fn login_buffer_with(base: &str, credentials: &Credentials, agent: ureq::Agent) -> Result<String> {
-    #[derive(Deserialize)]
-    struct Answer {
-        #[serde(default)]
-        ret: i64,
-        #[serde(default, deserialize_with = "deserialize_flexible_i64")]
-        code: i64,
-        #[serde(default)]
-        msg: String,
-        #[serde(default, alias = "extInfo")]
-        ext_info: Option<ExtInfo>,
-    }
-    #[derive(Default, Deserialize)]
-    struct ExtInfo {
-        #[serde(default, alias = "listS")]
-        list_s: ListS,
-    }
-    #[derive(Default, Deserialize)]
-    struct ListS {
-        #[serde(default, alias = "loginBuffer")]
-        login_buffer: Field,
-    }
-    #[derive(Default, Deserialize)]
-    struct Field {
-        #[serde(default)]
-        value: Vec<String>,
-    }
-
     let payload = serde_json::json!({
         "extInfo": {
             "listS": {
@@ -469,21 +525,143 @@ fn login_buffer_with(base: &str, credentials: &Credentials, agent: ureq::Agent) 
             ),
         )
         .send_string(&body)
-        .map_err(|err| Error::Network(format!("the buffer request failed: {err}")))?;
-    let answer: Answer = serde_json::from_reader(response.into_reader())
+        .map_err(map_http_failure("the buffer request"))?;
+    let value: Value = serde_json::from_reader(response.into_reader())
         .map_err(|err| Error::Protocol(format!("the buffer answer is malformed: {err}")))?;
-    let refused = answer.ret != 0 || answer.code != 0;
-    if refused {
+    let Some(code) = parse_code(&value) else {
+        return Err(Error::Protocol(
+            "credential response code must be an integer".to_owned(),
+        ));
+    };
+    if code != 0 {
+        let message = redact_credentials(
+            &value
+                .get("msg")
+                .map(display_value)
+                .unwrap_or_default(),
+            credentials,
+        );
         return Err(Error::Upstream(format!(
-            "the buffer request was refused (ret {}, code {}, msg {})",
-            answer.ret, answer.code, answer.msg
+            "login_buffer failed: code={code} msg={message}"
         )));
     }
-    answer
-        .ext_info
-        .and_then(|ext| ext.list_s.login_buffer.value.into_iter().next())
-        .filter(|buffer| !buffer.is_empty())
-        .ok_or_else(|| Error::Upstream("the buffer answer carried no buffer".to_owned()))
+    for candidate in [
+        string_slice_path(&value, &["ext_info", "list_s", "login_buffer", "value"]),
+        string_slice_path(&value, &["extInfo", "listS", "login_buffer", "value"]),
+        string_slice_path(&value, &["extInfo", "list_s", "login_buffer", "value"]),
+        string_slice_path(&value, &["ext_info", "listS", "login_buffer", "value"]),
+    ] {
+        if let Some(first) = candidate.into_iter().next() {
+            if !first.is_empty() {
+                return Ok(first);
+            }
+        }
+    }
+    Err(Error::Upstream("login_buffer response is empty".to_owned()))
+}
+
+fn string_slice_path(value: &Value, path: &[&str]) -> Vec<String> {
+    let mut current = value;
+    for key in path {
+        let Some(next) = current.get(*key) else {
+            return Vec::new();
+        };
+        current = next;
+    }
+    current
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_code(value: &Value) -> Option<i64> {
+    match value.get("code")? {
+        Value::Number(number) => number
+            .as_i64()
+            .filter(|code| i32::try_from(*code).is_ok()),
+        Value::String(text) => text
+            .parse::<i64>()
+            .ok()
+            .filter(|code| i32::try_from(*code).is_ok()),
+        _ => None,
+    }
+}
+
+fn display_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_login_type(value: &str) -> String {
+    let normalized = value.trim().to_ascii_uppercase();
+    if normalized.is_empty() {
+        "WX".to_owned()
+    } else {
+        normalized
+    }
+}
+
+fn redact_credentials(message: &str, credentials: &Credentials) -> String {
+    let mut out = message.to_owned();
+    for secret in [
+        credentials.access_token.as_str(),
+        credentials.refresh_token.as_str(),
+        credentials.open_id.as_str(),
+    ] {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
+    out
+}
+
+fn string_field(value: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(Value::String(text)) = value.get(*key) {
+            if !text.is_empty() {
+                return text.clone();
+            }
+        }
+    }
+    String::new()
+}
+
+fn first_i64(value: &Value, keys: &[&str]) -> i64 {
+    for key in keys {
+        let Some(field) = value.get(*key) else {
+            continue;
+        };
+        let parsed = match field {
+            Value::Number(number) => number
+                .as_i64()
+                .or_else(|| number.as_f64().map(|float| float as i64))
+                .unwrap_or(0),
+            Value::String(text) => text.trim().parse::<i64>().unwrap_or(0),
+            _ => 0,
+        };
+        if parsed != 0 {
+            return parsed;
+        }
+    }
+    0
+}
+
+fn map_http_failure(context: &'static str) -> impl FnOnce(ureq::Error) -> Error {
+    move |err| match err {
+        ureq::Error::Status(status, _) => Error::Network(format!("{context} failed: HTTP {status}")),
+        ureq::Error::Transport(transport) => Error::Network(format!(
+            "{context} failed: {}",
+            transport.message().unwrap_or("transport error")
+        )),
+    }
 }
 
 // ---------------------------------------------------------------- internals
@@ -502,24 +680,6 @@ pub(crate) fn set_cookie(jar: &mut Vec<(String, String)>, name: String, value: S
     match jar.iter_mut().find(|(known, _)| known == &name) {
         Some(slot) => slot.1 = value,
         None => jar.push((name, value)),
-    }
-}
-
-/// Absorbs the cookies of a response into the credentials.
-fn absorb_cookies(credentials: &mut Credentials, response: &ureq::Response) {
-    for cookie in response.all("set-cookie") {
-        let Some((name, value)) = split_cookie(cookie) else {
-            continue;
-        };
-        match credentials
-            .cookies
-            .iter_mut()
-            .find(|(known, _)| known == &name)
-        {
-            Some(slot) => slot.1.clone_from(&value),
-            None => credentials.cookies.push((name.clone(), value.clone())),
-        }
-        absorb(credentials, &name, &value);
     }
 }
 
@@ -553,36 +713,6 @@ pub(crate) fn split_cookie(header: &str) -> Option<(String, String)> {
     Some((name.trim().to_owned(), value.trim().to_owned()))
 }
 
-fn record_credential_expiry(credentials: &mut Credentials, expires_in: i64, check: bool) {
-    let now = crate::store::now();
-    credentials.refreshed_at = now;
-    if expires_in > 0 {
-        credentials.expires_in = expires_in;
-        credentials.expires_at = now + expires_in;
-    } else if !check && credentials.expires_at <= now {
-        // The official service sometimes omits the lifetime on a successful
-        // refresh. Two hours is the ordinary WX access-token lifetime.
-        credentials.expires_in = 7200;
-        credentials.expires_at = now + 7200;
-    }
-}
-
-fn deserialize_flexible_i64<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Flexible {
-        Number(i64),
-        Text(String),
-    }
-    Ok(match Flexible::deserialize(deserializer)? {
-        Flexible::Number(value) => value,
-        Flexible::Text(value) => value.parse().unwrap_or(0),
-    })
-}
-
 fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
     match name {
         "accesstoken" => credentials.access_token = value.to_owned(),
@@ -590,6 +720,11 @@ fn absorb(credentials: &mut Credentials, name: &str, value: &str) {
         "refreshtoken" => credentials.refresh_token = value.to_owned(),
         "logintype" => credentials.login_type = value.to_owned(),
         "scope" => credentials.scope = value.to_owned(),
+        "nickname" => {
+            credentials
+                .extra
+                .insert("nickname".to_owned(), value.to_owned());
+        }
         _ => {}
     }
 }
@@ -927,5 +1062,212 @@ mod tests {
         assert_eq!(header.matches("openid=").count(), 1, "{header}");
         assert!(!header.contains("yybClient-id"), "{header}");
         assert!(!header.contains("channel="), "{header}");
+    }
+
+    fn test_agent() -> ureq::Agent {
+        crate::http::agent_with(Duration::from_secs(5), 0, None).unwrap()
+    }
+
+    fn header_value<'a>(request: &'a str, name: &str) -> &'a str {
+        request
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn appstore_refresh_uses_the_legacy_auth_route_fields() {
+        let response = respond(
+            "200 OK",
+            r#"{"code":0,"msg":"","user_info":{"open_id":"OW","access_token":"AT-new","refresh_token":"RT-new","expires_in":"3600"}}"#,
+        );
+        let (base, seen, handle) = serve(vec![response]);
+        let mut credentials = Credentials {
+            open_id: "OW".to_owned(),
+            access_token: "AT-old".to_owned(),
+            refresh_token: "RT-old".to_owned(),
+            login_type: "wx".to_owned(),
+            ..Credentials::default()
+        };
+        let before = crate::store::now();
+        refresh_at_mode(&base, &mut credentials, &test_agent(), true).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(credentials.access_token, "AT-new");
+        assert_eq!(credentials.refresh_token, "RT-new");
+        assert_eq!(credentials.login_type, "WX");
+        assert_eq!(credentials.expires_in, 3600);
+        assert!(credentials.expires_at >= before + 3600);
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(
+            request.starts_with("POST /pc_yyb_auth/pcyyb_refresh_token_auth HTTP/1.1"),
+            "{request}"
+        );
+        assert_eq!(header_value(&request, "Ual-Access-Businessid"), "pc_yyb_auth");
+        assert!(!request.to_lowercase().contains("\r\ncookie:"), "{request}");
+        let raw_body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert_eq!(
+            raw_body,
+            r#"{"userInfo":{"openId":"OW","refreshToken":"RT-old","accessToken":"AT-old","loginType":"WX"}}"#
+        );
+        let wanted = {
+            let mut hasher = md5::Md5::new();
+            hasher.update(raw_body.as_bytes());
+            hasher.update(header_value(&request, "Ual-Access-Timestamp").as_bytes());
+            hasher.update(ACCESS_KEY.as_bytes());
+            hasher.update(header_value(&request, "Ual-Access-Nonce").as_bytes());
+            hasher.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(header_value(&request, "Ual-Access-Signature"), wanted);
+    }
+
+    #[test]
+    fn appstore_refresh_source_route_and_ambiguous_check_login_fallback() {
+        let first = respond("200 OK", r#"{"code":-109,"msg":"RC_PARAMS_INVALID"}"#);
+        let second = respond(
+            "200 OK",
+            r#"{"code":0,"user_info":{"access_token":"AT-checked","refresh_token":"RT-checked","expires_in":7200}}"#,
+        );
+        let (base, seen, handle) = serve(vec![first, second]);
+        let mut credentials = Credentials {
+            open_id: "OW".to_owned(),
+            access_token: "AT-old".to_owned(),
+            refresh_token: "RT-old".to_owned(),
+            ..Credentials::default()
+        };
+        refresh_at_mode(&base, &mut credentials, &test_agent(), false).unwrap();
+        handle.join().unwrap();
+        assert_eq!(credentials.access_token, "AT-checked");
+        assert_eq!(credentials.refresh_token, "RT-checked");
+        assert_eq!(credentials.login_type, "WX");
+        let seen = seen.lock().unwrap();
+        let first = &seen[0];
+        let second = &seen[1];
+        assert!(
+            first.starts_with("POST /pc_yyb/pcyyb_refresh_token HTTP/1.1"),
+            "{first}"
+        );
+        assert_eq!(header_value(first, "Ual-Access-Businessid"), "pc_yyb");
+        assert!(
+            second.starts_with("POST /pc_yyb/pcyyb_check_login HTTP/1.1"),
+            "{second}"
+        );
+        assert_eq!(header_value(second, "Ual-Access-Businessid"), "pc_yyb");
+        let raw_body = second.split("\r\n\r\n").nth(1).unwrap_or("");
+        let wanted = {
+            let mut hasher = md5::Md5::new();
+            hasher.update(raw_body.as_bytes());
+            hasher.update(header_value(second, "Ual-Access-Timestamp").as_bytes());
+            hasher.update(header_value(second, "Ual-Access-Nonce").as_bytes());
+            hasher.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(header_value(second, "Ual-Access-Signature"), wanted);
+    }
+
+    #[test]
+    fn credential_code_accepts_integer_strings_and_rejects_malformed_shapes() {
+        for (body, want) in [
+            (r#"{"code":0}"#, Some(0)),
+            (r#"{"code":"0"}"#, Some(0)),
+            (r#"{"code":42007}"#, Some(42007)),
+            (r#"{"code":"42007"}"#, Some(42007)),
+            (r#"{"code":"-101"}"#, Some(-101)),
+            (r#"{}"#, None),
+            (r#"{"code":null}"#, None),
+            (r#"{"code":false}"#, None),
+            (r#"{"code":{}}"#, None),
+            (r#"{"code":0.5}"#, None),
+            (r#"{"code":0.0}"#, None),
+            (r#"{"code":0e0}"#, None),
+            (r#"{"code":"invalid-secret"}"#, None),
+            (r#"{"code":2147483648}"#, None),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parse_code(&value), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn appstore_profile_reads_fields_without_treating_codes_as_errors() {
+        let response = respond(
+            "200 OK",
+            r#"{"ret":7,"code":-109,"nick_name":"远程昵称","headimgurl":"https://example.invalid/a.png"}"#,
+        );
+        let (base, seen, handle) = serve(vec![response]);
+        let credentials = Credentials {
+            open_id: "OW".to_owned(),
+            access_token: "AT".to_owned(),
+            ..Credentials::default()
+        };
+        let profile = user_profile_at(&base, &credentials, &test_agent()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(profile.nick_name, "远程昵称");
+        assert_eq!(profile.avatar, "https://example.invalid/a.png");
+        let request = &seen.lock().unwrap()[0];
+        assert!(
+            request.starts_with("GET /pc_yyb/pcyyb_get_user_info HTTP/1.1"),
+            "{request}"
+        );
+        assert_eq!(header_value(request, "Ual-Access-Businessid"), "pc_yyb");
+        assert_eq!(header_value(request, "Ual-Access-Login-Type"), "2");
+        assert_eq!(header_value(request, "Ual-Access-Guid"), "web");
+    }
+
+    #[test]
+    fn appstore_buffer_accepts_string_zero_and_camel_paths_and_redacts_errors() {
+        let response = respond(
+            "200 OK",
+            r#"{"ret":5,"code":"0","extInfo":{"listS":{"login_buffer":{"value":["BUF-CAMEL"]}}}}"#,
+        );
+        let (base, seen, handle) = serve(vec![response]);
+        let credentials = Credentials {
+            open_id: "OW".to_owned(),
+            access_token: "AT-secret".to_owned(),
+            refresh_token: "RT-secret".to_owned(),
+            ..Credentials::default()
+        };
+        let buffer =
+            login_buffer_with(&base, &credentials, test_agent()).expect("camel path buffer");
+        handle.join().unwrap();
+        assert_eq!(buffer, "BUF-CAMEL");
+        let request = seen.lock().unwrap()[0].clone();
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        let wanted = {
+            let mut hasher = md5::Md5::new();
+            hasher.update(body.as_bytes());
+            hasher.update(header_value(&request, "Ual-Access-Timestamp").as_bytes());
+            hasher.update(ACCESS_KEY.as_bytes());
+            hasher.update(header_value(&request, "Ual-Access-Nonce").as_bytes());
+            hasher.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(header_value(&request, "Ual-Access-Signature"), wanted);
+
+        let response = respond(
+            "200 OK",
+            r#"{"code":-101,"msg":"rejected AT-secret RT-secret OW"}"#,
+        );
+        let (base, _, handle) = serve(vec![response]);
+        let error = login_buffer_with(&base, &credentials, test_agent()).unwrap_err();
+        handle.join().unwrap();
+        let text = error.to_string();
+        assert!(
+            text.contains("login_buffer failed: code=-101 msg=rejected"),
+            "{text}"
+        );
+        assert!(!text.contains("AT-secret"), "{text}");
+        assert!(!text.contains("RT-secret"), "{text}");
+        assert!(!text.contains("OW"), "{text}");
     }
 }

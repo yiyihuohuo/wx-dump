@@ -575,6 +575,10 @@ fn parse_code(value: &Value) -> Option<i64> {
         Value::Number(number) => number
             .as_i64()
             .filter(|code| i32::try_from(*code).is_ok()),
+        Value::String(text) => text
+            .parse::<i64>()
+            .ok()
+            .filter(|code| i32::try_from(*code).is_ok()),
         _ => None,
     }
 }

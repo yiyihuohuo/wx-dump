@@ -17,7 +17,7 @@ pub(crate) mod qbbrowser;
 #[cfg(test)]
 pub(crate) mod testing;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::oauth::{self, ClientIdentity, LoginSession};
 use crate::session::Credentials;
 
@@ -298,16 +298,28 @@ pub(crate) fn exchange(
 /// Optional post-exchange step: renew once and fetch the display profile.
 pub(crate) fn hydrate(channel: Channel, credentials: &mut Credentials) -> Result<Profile> {
     match channel {
-        Channel::Appstore => {
-            let _ = crate::ual::refresh_token(credentials);
-            match crate::ual::user_profile(credentials) {
-                Ok(profile) => Ok(Profile {
-                    nick_name: profile.nick_name,
-                    avatar: profile.avatar,
-                }),
-                Err(_) => Ok(Profile::default()),
-            }
-        }
+        Channel::Appstore => match crate::ual::user_profile(credentials) {
+            Ok(profile) => Ok(Profile {
+                nick_name: if profile.nick_name.is_empty() {
+                    credentials
+                        .extra
+                        .get("nickname")
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    profile.nick_name
+                },
+                avatar: profile.avatar,
+            }),
+            Err(_) => Ok(Profile {
+                nick_name: credentials
+                    .extra
+                    .get("nickname")
+                    .cloned()
+                    .unwrap_or_default(),
+                avatar: String::new(),
+            }),
+        },
         Channel::GameAssist => gameassist::hydrate(credentials),
         Channel::Pcmgr => pcmgr::hydrate(credentials),
         Channel::Qbbrowser => qbbrowser::hydrate(credentials),
@@ -328,16 +340,7 @@ pub fn login_buffer(channel: Channel, credentials: &Credentials, device: &str) -
 /// Renews credentials without a new scan.
 pub fn refresh(channel: Channel, credentials: &mut Credentials) -> Result<()> {
     match channel {
-        Channel::Appstore => {
-            if let Err(refresh_err) = crate::ual::refresh_token(credentials) {
-                crate::ual::check_login(credentials).map_err(|check_err| {
-                    Error::Upstream(format!(
-                        "keepalive refresh failed ({refresh_err}); check login failed ({check_err})"
-                    ))
-                })?;
-            }
-            Ok(())
-        }
+        Channel::Appstore => crate::ual::refresh_token(credentials),
         Channel::GameAssist => gameassist::refresh(credentials),
         Channel::Pcmgr => pcmgr::refresh(credentials),
         Channel::Qbbrowser => qbbrowser::refresh(credentials),
