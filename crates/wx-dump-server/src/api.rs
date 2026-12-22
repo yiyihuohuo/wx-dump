@@ -954,12 +954,11 @@ mod remote_impl {
     // and a read error is not an empty account list.
     fn public_accounts() -> Result<(Value, Vec<Value>, bool), wx_dump_remote::Error> {
         let remote = client()?;
-        let current = remote.account()?;
+        let (current, rows) = remote.store().account_snapshot()?;
         let stale = current
             .as_ref()
             .is_some_and(|account| account.state == wx_dump_remote::AccountState::Stale);
-        let accounts = remote
-            .accounts()?
+        let accounts = rows
             .iter()
             .map(|a| account_row(a, current.as_ref()))
             .collect();
