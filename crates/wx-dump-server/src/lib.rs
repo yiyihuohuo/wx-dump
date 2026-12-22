@@ -264,12 +264,16 @@ pub async fn serve(
     }
 
     let state = state::AppState::new(args.admin_key.clone(), args.workspace.clone())?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    // Only the listening service owns startup migration. A damaged account
+    // store must not prevent unrelated operations such as local exports.
+    if let Err(err) = wx_dump_remote::Store::open().and_then(|s| s.migrate_legacy_accounts()) {
+        tracing::warn!(target: "wx-dump::server", error = %err, "account migration failed");
+    }
     start_keepalive_task(state.clone());
     start_device_subscription_restore();
     let router = api::router(state.clone());
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let local = listener.local_addr()?;
     tracing::info!(target: "wx-dump::server", address = %local, "listening");
     println!(
         "wx-dump {} listening on http://{local}",

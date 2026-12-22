@@ -13,7 +13,7 @@
 //! ```text
 //! <data dir>/wx-dump/remote/
 //!   account.json           the currently selected account (mirror, or absent)
-//!   accounts/<key>.json    every remembered account, keyed by openid
+//!   accounts/<key>.json    every remembered account, keyed by channel and identity
 //!   pending/<uuid>.json    logins waiting for a scan, resumable after a restart
 //!   metadata.json          Mini Program names / icon URLs, keyed by original id
 //!   icons/<sha256>.bin     cached launcher icons
@@ -204,10 +204,25 @@ impl Store {
         self.root.join("pending").join(format!("{safe}.json"))
     }
 
+    /// Read the selection without importing or archiving account data. A
+    /// shared-library consumer (e.g. search) is not the migration owner.
     pub fn account(&self) -> Result<Option<Account>> {
         let _lock = self.lock_accounts()?;
-        self.adopt_legacy_layout()?;
-        Ok(self.mirror()?.and_then(|file| file.account))
+        if let Some(file) = self.mirror()? {
+            return Ok(file.account);
+        }
+        let Some(legacy) = self.legacy_accounts()? else {
+            return Ok(None);
+        };
+        let records = self.sorted_records()?;
+        Ok(Self::resolve_selection(None, &legacy, &records).0)
+    }
+
+    /// Explicitly finish an old import at service startup, before consumers
+    /// that only understand the mirror start reading the selected account.
+    pub fn migrate_legacy_accounts(&self) -> Result<()> {
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()
     }
 
     fn mirror(&self) -> Result<Option<AccountFile>> {
@@ -330,15 +345,20 @@ impl Store {
         self.snapshot_locked()
     }
 
-    fn snapshot_locked(&self) -> Result<(Option<Account>, Vec<Account>, String)> {
-        let mirror = self.mirror()?;
-        let legacy = self.legacy_accounts()?.unwrap_or_default();
+    fn sorted_records(&self) -> Result<Vec<Account>> {
         let mut rows: Vec<_> = self
             .account_records()?
             .into_iter()
             .map(|(_, row)| row)
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        Ok(rows)
+    }
+
+    fn snapshot_locked(&self) -> Result<(Option<Account>, Vec<Account>, String)> {
+        let mirror = self.mirror()?;
+        let legacy = self.legacy_accounts()?.unwrap_or_default();
+        let mut rows = self.sorted_records()?;
         let (current, revision) = Self::resolve_selection(mirror, &legacy, &rows);
         // An interrupted import may have left both layouts. An existing record
         // always wins over the old list, even if its clock was behind.
@@ -562,12 +582,7 @@ impl Store {
         };
         let mirror = self.mirror()?;
         let needs_mirror = mirror.is_none();
-        let mut records: Vec<_> = self
-            .account_records()?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
-        records.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        let records = self.sorted_records()?;
         let (selected, _) = Self::resolve_selection(mirror, &rows, &records);
         let mut known: std::collections::BTreeSet<_> = records
             .iter()
@@ -748,7 +763,10 @@ mod tests {
         assert_eq!(snapshot.1.len(), 2);
         assert!(legacy.exists());
         assert_eq!(store.account_records().unwrap().len(), 1);
-        store.account().unwrap();
+        assert_eq!(store.account().unwrap(), snapshot.0);
+        assert!(legacy.exists());
+        assert_eq!(store.account_records().unwrap().len(), 1);
+        store.migrate_legacy_accounts().unwrap();
         assert_eq!(store.versioned_snapshot().unwrap(), snapshot);
         assert_eq!(snapshot.2, rev);
         assert_eq!(std::fs::read(archive).unwrap(), b"prior archive");
@@ -759,6 +777,37 @@ mod tests {
         let again = Store::at(store.root.clone()).unwrap();
         assert!(again.account().unwrap().is_none());
         assert!(again.accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn consumer_reads_do_not_import_or_replace_legacy_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = crate::Remote::open_at(dir.path().join("remote")).unwrap();
+        let store = remote.store();
+        let old = store.root.join("accounts.json");
+        let contents = serde_json::json!({"accounts":[
+            identified("old", "a", 30), identified("other", "b", 20)
+        ]})
+        .to_string();
+        std::fs::write(&old, &contents).unwrap();
+        let current = identified("current", "a", 1);
+        store.write_record(&current).unwrap();
+        let before = store.versioned_snapshot().unwrap();
+        assert_eq!(remote.account().unwrap(), Some(current));
+        assert!(remote.is_signed_in().unwrap());
+        assert_eq!(remote.resolve_account().unwrap().nick_name, "current");
+        assert_eq!(store.versioned_snapshot().unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), contents);
+        assert!(!store.account_path().exists());
+        assert_eq!(store.account_records().unwrap().len(), 1);
+
+        store.migrate_legacy_accounts().unwrap();
+        let after = store.versioned_snapshot().unwrap();
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1, before.1);
+        assert!(!after.2.is_empty());
+        store.migrate_legacy_accounts().unwrap();
+        assert_eq!(store.versioned_snapshot().unwrap(), after);
     }
 
     #[test]
@@ -1055,6 +1104,7 @@ mod tests {
         });
         std::fs::write(root.join("accounts.json"), legacy.to_string()).unwrap();
 
+        store.migrate_legacy_accounts().unwrap();
         let account = store.account().unwrap().expect("adopted");
         assert_eq!(account.nick_name, "Newest");
         assert!(root.join("accounts.json.legacy").is_file());
@@ -1142,7 +1192,7 @@ mod tests {
         let root = dir.path().join("remote");
         let store = Store::at(root.clone()).unwrap();
         store.write_mirror(identified("Solo", "owSOLO", 1)).unwrap();
-        // No accounts/ records yet: first list must adopt the single account.
+        // A mirror-only row must be visible without writing a copy.
         assert_eq!(store.accounts().unwrap().len(), 1);
         assert_eq!(store.accounts().unwrap()[0].nick_name, "Solo");
     }

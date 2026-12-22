@@ -2,7 +2,7 @@
 // Telegram: ryf5584
 // GitHub: https://github.com/ryf5584
 
-//! The account model. One installation remembers at most one account.
+//! The account model. An installation can remember multiple accounts and select one.
 
 use serde::{Deserialize, Serialize};
 
@@ -43,10 +43,7 @@ impl AccountState {
     }
 }
 
-/// The one account this installation remembers.
-///
-/// A new login overwrites the record wholesale: same `openid` means the same person
-/// re-authorised (fresh keys), a different `openid` means the account was replaced.
+/// One remembered account. The provider and effective identity identify the row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     /// Channel that issued the credentials.
