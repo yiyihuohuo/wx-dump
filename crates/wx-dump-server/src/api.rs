@@ -940,36 +940,46 @@ mod remote_impl {
         value.map(parse_channel).transpose()
     }
 
-    fn account_view(remote: &Remote) -> Value {
-        remote
-            .account()
-            .ok()
-            .flatten()
-            .map(|account| account_json(&account, true))
-            .unwrap_or(Value::Null)
+    fn account_row(
+        account: &wx_dump_remote::Account,
+        current: Option<&wx_dump_remote::Account>,
+    ) -> Value {
+        account_json(
+            account,
+            current.is_some_and(|selected| selected.same_person(account)),
+        )
+    }
+
+    // Read the selected account once per response. Empty openids are not identities,
+    // and a read error is not an empty account list.
+    fn public_accounts() -> Result<(Value, Vec<Value>, bool), wx_dump_remote::Error> {
+        let remote = client()?;
+        let current = remote.account()?;
+        let stale = current
+            .as_ref()
+            .is_some_and(|account| account.state == wx_dump_remote::AccountState::Stale);
+        let accounts = remote
+            .accounts()?
+            .iter()
+            .map(|a| account_row(a, current.as_ref()))
+            .collect();
+        let selected = current
+            .as_ref()
+            .map(|account| account_json(account, true))
+            .unwrap_or(Value::Null);
+        Ok((selected, accounts, stale))
     }
 
     pub(super) async fn status() -> Response {
-        match tokio::task::spawn_blocking(client).await {
-            Ok(Ok(remote)) => {
-                let current = remote.account().ok().flatten();
-                let stale = current
-                    .as_ref()
-                    .is_some_and(|account| account.state == wx_dump_remote::AccountState::Stale);
-                let current_openid = current.as_ref().and_then(|a| a.openid.clone());
-                let accounts: Vec<Value> = remote
-                    .accounts()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|a| account_json(a, a.openid == current_openid))
-                    .collect();
+        match tokio::task::spawn_blocking(public_accounts).await {
+            Ok(Ok((current, accounts, stale))) => {
                 let (active, connected, interval_seconds, timeout_seconds) =
                     wx_dump_remote::device_subscription_summary();
                 success(
                     "ilink status",
                     json!({
                         "implementation": "native",
-                        "account": account_view(&remote),
+                        "account": current,
                         "accounts": accounts,
                         "subscriptions": {
                             "active": active,
@@ -1005,21 +1015,8 @@ mod remote_impl {
 
     /// Every remembered account, newest first, with the current one flagged.
     pub(super) async fn accounts() -> Response {
-        match tokio::task::spawn_blocking(|| {
-            let remote = client()?;
-            let current_openid = remote.account()?.and_then(|a| a.openid);
-            let accounts = remote.accounts()?;
-            Ok::<_, wx_dump_remote::Error>((current_openid, accounts))
-        })
-        .await
-        {
-            Ok(Ok((current_openid, accounts))) => {
-                let items: Vec<Value> = accounts
-                    .iter()
-                    .map(|a| account_json(a, a.openid == current_openid))
-                    .collect();
-                success("ilink accounts", json!({ "accounts": items }))
-            }
+        match tokio::task::spawn_blocking(public_accounts).await {
+            Ok(Ok((_, items, _))) => success("ilink accounts", json!({ "accounts": items })),
             Ok(Err(err)) => remote_failure("ilink accounts", &err),
             Err(err) => internal_error("ilink accounts", &err.to_string()),
         }
@@ -1086,11 +1083,11 @@ mod remote_impl {
             let remote = client()?;
             if body.all {
                 let results = remote.keepalive_all(240);
-                let current = remote.account()?.and_then(|account| account.openid);
+                let current = remote.account()?;
                 let accounts: Vec<Value> = results
                     .into_iter()
                     .map(|result| match result {
-                        Ok(account) => account_json(&account, account.openid == current),
+                        Ok(account) => account_row(&account, current.as_ref()),
                         Err(err) => json!({ "error": err.to_string() }),
                     })
                     .collect();
@@ -1675,6 +1672,26 @@ mod remote_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn public_selection_requires_a_nonempty_identity_on_the_same_channel() {
+            use wx_dump_remote::{Account, Channel};
+            let selected = Account {
+                provider: Channel::Pcmgr,
+                identity: "pcmgr:a".to_owned(),
+                ..Account::default()
+            };
+            let mut other = selected.clone();
+            other.identity = "pcmgr:b".to_owned();
+            assert_eq!(account_row(&selected, None)["current"], false);
+            assert_eq!(account_row(&other, Some(&selected))["current"], false);
+            assert_eq!(account_row(&selected, Some(&selected))["current"], true);
+            other.identity.clone_from(&selected.identity);
+            other.provider = Channel::GameAssist;
+            assert_eq!(account_row(&other, Some(&selected))["current"], false);
+            let empty = Account::default();
+            assert_eq!(account_row(&empty, Some(&empty))["current"], false);
+        }
 
         #[test]
         fn the_provider_filter_is_optional_and_validated() {
