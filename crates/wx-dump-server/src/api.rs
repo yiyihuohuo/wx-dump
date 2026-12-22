@@ -952,9 +952,9 @@ mod remote_impl {
 
     // Read the selected account once per response. Empty openids are not identities,
     // and a read error is not an empty account list.
-    fn public_accounts() -> Result<(Value, Vec<Value>, bool), wx_dump_remote::Error> {
+    fn public_accounts() -> Result<(Value, Vec<Value>, bool, String), wx_dump_remote::Error> {
         let remote = client()?;
-        let (current, rows) = remote.store().account_snapshot()?;
+        let (current, rows, revision) = remote.store().versioned_snapshot()?;
         let stale = current
             .as_ref()
             .is_some_and(|account| account.state == wx_dump_remote::AccountState::Stale);
@@ -966,12 +966,12 @@ mod remote_impl {
             .as_ref()
             .map(|account| account_json(account, true))
             .unwrap_or(Value::Null);
-        Ok((selected, accounts, stale))
+        Ok((selected, accounts, stale, revision))
     }
 
     pub(super) async fn status() -> Response {
         match tokio::task::spawn_blocking(public_accounts).await {
-            Ok(Ok((current, accounts, stale))) => {
+            Ok(Ok((current, accounts, stale, revision))) => {
                 let (active, connected, interval_seconds, timeout_seconds) =
                     wx_dump_remote::device_subscription_summary();
                 success(
@@ -979,6 +979,7 @@ mod remote_impl {
                     json!({
                         "implementation": "native",
                         "account": current,
+                        "selectionRevision": revision,
                         "accounts": accounts,
                         "subscriptions": {
                             "active": active,
@@ -1015,7 +1016,7 @@ mod remote_impl {
     /// Every remembered account, newest first, with the current one flagged.
     pub(super) async fn accounts() -> Response {
         match tokio::task::spawn_blocking(public_accounts).await {
-            Ok(Ok((_, items, _))) => success("ilink accounts", json!({ "accounts": items })),
+            Ok(Ok((_, items, _, _))) => success("ilink accounts", json!({ "accounts": items })),
             Ok(Err(err)) => remote_failure("ilink accounts", &err),
             Err(err) => internal_error("ilink accounts", &err.to_string()),
         }

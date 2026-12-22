@@ -562,6 +562,7 @@ impl Remote {
         }
         // The channel knows its own renewal chain (App Store: refresh, then one
         // signed check-login when the gateway wraps the rejection with -109).
+        let expected = account.clone();
         let original_expires_at = credentials.expires_at;
         let original_access = credentials.access_token.clone();
         let original_refresh = credentials.refresh_token.clone();
@@ -571,7 +572,7 @@ impl Remote {
             if definitive_credential_failure(&err) {
                 account.state = AccountState::Stale;
                 account.updated_at = store::now();
-                let _ = self.store.save_account(account.clone());
+                self.store.update_existing(&expected, account)?;
                 if let Some((provider, guid)) = account_subscription_target(account) {
                     self.release_unused_device_subscription(provider, &guid);
                 }
@@ -610,7 +611,7 @@ impl Remote {
         account.updated_at = account.last_refresh_at;
         // Official token keepalive does not obtain a new iLink login buffer.
         // Buffer recovery happens on demand, when a protocol call needs it.
-        self.store.save_account(account.clone())
+        self.store.update_existing(&expected, account)
     }
 
     /// Whether the stored record is still the one this refresh started from.
@@ -621,7 +622,7 @@ impl Remote {
             .accounts()?
             .into_iter()
             .find(|stored| keepalive_key(stored) == key)
-            .is_some_and(|stored| stored.updated_at == snapshot.updated_at))
+            .is_some_and(|stored| stored == *snapshot))
     }
 
     /// The remembered account, when one is signed in.

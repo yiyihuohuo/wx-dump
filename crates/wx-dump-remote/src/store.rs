@@ -42,6 +42,8 @@ const SCHEMA: u32 = 2;
 struct AccountFile {
     schema: u32,
     #[serde(default)]
+    selection_revision: String,
+    #[serde(default)]
     account: Option<Account>,
 }
 
@@ -123,6 +125,40 @@ impl Store {
         &self.root
     }
 
+    // Lock a stable companion, never a JSON file that is replaced by rename.
+    // The OS drops the lock on process exit. Never hold it across network I/O.
+    fn lock_accounts(&self) -> Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        let path = self.root.join(".accounts.lock");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+            let start = std::time::Instant::now();
+            loop {
+                match options.open(&path) {
+                    Ok(file) => return Ok(file),
+                    Err(e) if e.raw_os_error() == Some(32) && start.elapsed().as_secs() < 5 => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(Error::io("locking account store", e)),
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = options
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| Error::io("opening account lock", e))?;
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+                .map_err(|e| Error::io("locking account store", e.into()))?;
+            Ok(file)
+        }
+    }
+
     fn account_path(&self) -> PathBuf {
         self.root.join("account.json")
     }
@@ -169,71 +205,97 @@ impl Store {
         self.root.join("pending").join(format!("{safe}.json"))
     }
 
-    /// The one remembered account, newest migrations already folded in.
     pub fn account(&self) -> Result<Option<Account>> {
+        let _lock = self.lock_accounts()?;
         self.adopt_legacy_layout()?;
-        let path = self.account_path();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::io(format!("reading {}", path.display()), err)),
-        };
-        match serde_json::from_str::<AccountFile>(&text) {
-            Ok(file) => Ok(file.account),
-            Err(err) => {
-                // Keep the evidence: a user can recover by signing in again, but only if the
-                // old file is still there to inspect.
-                let backup = path.with_extension(format!("corrupt-{}", crate::store::now()));
-                let _ = std::fs::rename(&path, &backup);
-                tracing::warn!(
-                    target: "wx-dump::remote",
-                    path = %path.display(),
-                    backup = %backup.display(),
-                    error = %err,
-                    "account.json was unreadable; starting from no account"
-                );
-                Ok(None)
+        Ok(self.mirror()?.and_then(|file| file.account))
+    }
+
+    fn mirror(&self) -> Result<Option<AccountFile>> {
+        match std::fs::read(self.account_path()) {
+            Ok(bytes) => {
+                let file = decode_record::<AccountFile>(&bytes)?;
+                if file.schema > SCHEMA {
+                    return Err(Error::Protocol("unsupported account schema".into()));
+                }
+                Ok(Some(file))
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io("reading selected account", e)),
         }
     }
 
-    /// Saves the account, replacing whatever was remembered before. Also keeps
-    /// the matching `accounts/<key>.json` in sync when it already exists, so
-    /// mutations like mark_stale are reflected in the multi-account list.
-    pub fn save(&self, account: Account) -> Result<()> {
+    fn write_mirror(&self, account: Account) -> Result<()> {
         let file = AccountFile {
             schema: SCHEMA,
-            account: Some(account.clone()),
+            selection_revision: format!("{:032x}", rand::random::<u128>()),
+            account: Some(account),
         };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(|err| Error::Corrupt {
-            path: self.account_path().display().to_string(),
-            reason: err.to_string(),
-        })?;
-        write_atomic(&self.account_path(), &bytes)?;
-        let key = Self::account_key(&account);
-        let per_account = self.account_file_path(&key);
-        if per_account.is_file() {
-            let account_bytes =
-                serde_json::to_vec_pretty(&account).map_err(|err| Error::Corrupt {
-                    path: per_account.display().to_string(),
-                    reason: err.to_string(),
-                })?;
-            write_atomic(&per_account, &account_bytes)?;
+        let bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|_| Error::Protocol("encoding selected account".into()))?;
+        write_atomic(&self.account_path(), &bytes)
+    }
+
+    fn write_record(&self, account: &Account) -> Result<()> {
+        let path = self.account_file_path(&Self::account_key(account));
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let old = decode_record::<Account>(&bytes)?;
+                if !old.same_person(account) && old != *account {
+                    return Err(Error::Protocol("account file identity conflict".into()));
+                }
+                if old == *account {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("reading account record", e)),
+        }
+        let bytes = serde_json::to_vec_pretty(account)
+            .map_err(|_| Error::Protocol("encoding account record".into()))?;
+        write_atomic(&path, &bytes)
+    }
+
+    /// Compatibility entry point. Every identified login is also remembered.
+    pub fn save(&self, account: Account) -> Result<()> {
+        self.save_account(account)
+    }
+
+    /// A new login explicitly selects the account. Archive the old mirror first.
+    pub fn save_account(&self, account: Account) -> Result<()> {
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
+        self.archive_current()?;
+        if !account.effective_identity().trim().is_empty() {
+            self.write_record(&account)?;
+        }
+        self.write_mirror(account)
+    }
+
+    fn archive_current(&self) -> Result<()> {
+        if let Some(current) = self.mirror()?.and_then(|file| file.account) {
+            if !current.effective_identity().trim().is_empty() {
+                self.write_record(&current)?;
+            }
         }
         Ok(())
     }
 
-    /// Saves an account into the multi-account store and makes it the current one.
-    /// The same openid updates its existing record instead of creating a duplicate.
-    pub fn save_account(&self, account: Account) -> Result<()> {
-        self.migrate_single_to_multi()?;
-        let key = Self::account_key(&account);
-        let bytes = serde_json::to_vec_pretty(&account).map_err(|err| Error::Corrupt {
-            path: self.account_file_path(&key).display().to_string(),
-            reason: err.to_string(),
-        })?;
-        write_atomic(&self.account_file_path(&key), &bytes)?;
-        self.save(account)
+    /// Compare the complete snapshot, not a seconds-resolution timestamp. A late
+    /// background write must never select a different account or undo deletion.
+    pub(crate) fn update_existing(&self, expected: &Account, next: &Account) -> Result<()> {
+        let _lock = self.lock_accounts()?;
+        let (current, rows, _) = self.snapshot_locked()?;
+        if !expected.same_person(next) || !rows.iter().any(|row| row == expected) {
+            return Err(Error::Protocol(
+                "account changed while update was pending".into(),
+            ));
+        }
+        self.write_record(next)?;
+        if current.as_ref() == Some(expected) {
+            self.write_mirror(next.clone())?;
+        }
+        Ok(())
     }
 
     fn account_records(&self) -> Result<Vec<(PathBuf, Account)>> {
@@ -251,17 +313,39 @@ impl Store {
             let account = decode_record(&bytes)?;
             records.push((path, account));
         }
+        records.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(records)
     }
 
     /// Read a public-query snapshot without repairing, moving, or writing any record.
     /// The mirror decides selection and wins over an out-of-date matching copy.
     pub fn account_snapshot(&self) -> Result<(Option<Account>, Vec<Account>)> {
-        let mirror = self.account_path();
+        let (current, rows, _) = self.versioned_snapshot()?;
+        Ok((current, rows))
+    }
+
+    /// An opaque revision changes on every mirror replacement, including A→B→A.
+    pub fn versioned_snapshot(&self) -> Result<(Option<Account>, Vec<Account>, String)> {
+        let _lock = self.lock_accounts()?;
+        self.snapshot_locked()
+    }
+
+    fn snapshot_locked(&self) -> Result<(Option<Account>, Vec<Account>, String)> {
+        let mut revision = String::new();
         let mut rows = Vec::new();
-        let current = match std::fs::read(&mirror) {
-            Ok(bytes) => decode_record::<AccountFile>(&bytes)?.account,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let current = match self.mirror()? {
+            Some(file) => {
+                if file.selection_revision.len() == 32
+                    && file
+                        .selection_revision
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                {
+                    revision = file.selection_revision;
+                }
+                file.account
+            }
+            None => {
                 // Match the old layout's choice without migrating on a status poll.
                 match std::fs::read(self.root.join("accounts.json")) {
                     Ok(bytes) => {
@@ -273,7 +357,6 @@ impl Store {
                     Err(e) => return Err(Error::io("reading legacy accounts", e)),
                 }
             }
-            Err(e) => return Err(Error::io("reading selected account", e)),
         };
         rows.extend(self.account_records()?.into_iter().map(|(_, row)| row));
         if let Some(selected) = &current {
@@ -287,45 +370,12 @@ impl Store {
             !identity.trim().is_empty() && seen.insert((row.provider.id(), identity.to_owned()))
         });
         let current = current.filter(|row| !row.effective_identity().trim().is_empty());
-        Ok((current, rows))
+        Ok((current, rows, revision))
     }
 
-    /// Every remembered account, newest first. A legacy single `account.json`
-    /// is folded into the multi-account store on first access.
+    /// Same identity, ordering and error semantics as the public snapshot.
     pub fn accounts(&self) -> Result<Vec<Account>> {
-        self.migrate_single_to_multi()?;
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(self.accounts_dir()) else {
-            return Ok(out);
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            match serde_json::from_str::<Account>(&text) {
-                Ok(account) => out.push(account),
-                Err(_) => {
-                    let backup = path.with_extension("json.corrupt");
-                    let _ = std::fs::rename(&path, &backup);
-                }
-            }
-        }
-        out.sort_by_key(|account| std::cmp::Reverse(account.updated_at));
-        // Old files are keyed by bare openid, new ones by provider+identity;
-        // keep the newest copy of each logical account.
-        let mut seen = std::collections::BTreeSet::new();
-        out.retain(|account| {
-            seen.insert(format!(
-                "{}:{}",
-                account.provider.id(),
-                account.effective_identity()
-            ))
-        });
-        Ok(out)
+        Ok(self.account_snapshot()?.1)
     }
 
     /// Selects a remembered account by openid, mirroring it into `account.json`.
@@ -340,17 +390,25 @@ impl Store {
     /// openid, or the part after the channel prefix when a provider is given:
     /// every caller generation so far has used one of those.
     pub fn select_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
-        let found = self
-            .accounts()?
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
+        let (current, rows, _) = self.snapshot_locked()?;
+        let mut matches = rows
             .into_iter()
-            .find(|account| account_matches(account, provider, identity));
-        match found {
-            Some(account) => {
-                self.save(account)?;
-                Ok(true)
-            }
-            None => Ok(false),
+            .filter(|a| account_matches(a, provider, identity));
+        let Some(found) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some() {
+            return Err(Error::InvalidArgument(
+                "ambiguous account; specify provider and identity".into(),
+            ));
         }
+        self.archive_current()?;
+        if current.as_ref() != Some(&found) {
+            self.write_mirror(found)?;
+        }
+        Ok(true)
     }
 
     /// Deletes one remembered account by openid. When it was the current
@@ -361,66 +419,55 @@ impl Store {
 
     /// Deletes every stored copy of one (provider, identity).
     pub fn delete_account_in(&self, provider: Option<Channel>, identity: &str) -> Result<bool> {
-        let current = self.account()?;
-        let deleting_current = current
-            .as_ref()
-            .is_some_and(|account| account_matches(account, provider, identity));
-
-        // Decide the replacement from the remaining files BEFORE deleting, so
-        // the legacy mirror cannot be folded back in by a later read.
-        let mut others = Vec::new();
-        let mut stale = Vec::new();
-        for (path, account) in self.account_records()? {
-            if account_matches(&account, provider, identity) {
-                stale.push(path);
-            } else {
-                others.push(account);
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
+        let (current, rows, _) = self.snapshot_locked()?;
+        let mut matches = rows
+            .iter()
+            .filter(|a| account_matches(a, provider, identity));
+        let Some(found) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some() {
+            return Err(Error::InvalidArgument(
+                "ambiguous account; specify provider and identity".into(),
+            ));
+        }
+        let records = self.account_records()?;
+        if current.as_ref().is_some_and(|a| a.same_person(found)) {
+            // Do not silently select a hidden channel after deleting the current row.
+            match rows
+                .iter()
+                .find(|a| a.provider == found.provider && !a.same_person(found))
+            {
+                Some(next) => self.write_mirror(next.clone())?,
+                None => std::fs::remove_file(self.account_path())
+                    .map_err(|e| Error::io("removing current account", e))?,
             }
         }
-        if stale.is_empty() && !deleting_current {
-            return Ok(false);
-        }
-        for path in &stale {
-            std::fs::remove_file(path).map_err(|e| Error::io("removing account record", e))?;
-        }
-        if deleting_current {
-            others.sort_by_key(|account| std::cmp::Reverse(account.updated_at));
-            match others.into_iter().next() {
-                Some(next) => self.save(next)?,
-                None => {
-                    std::fs::remove_file(self.account_path())
-                        .map_err(|e| Error::io("removing current account", e))?;
-                }
+        for (path, row) in records {
+            if row.same_person(found) {
+                std::fs::remove_file(path).map_err(|e| Error::io("removing account record", e))?;
             }
         }
         Ok(true)
     }
 
-    /// Folds the legacy single `account.json` into `accounts/` once. Existing
-    /// accounts are left untouched.
-    fn migrate_single_to_multi(&self) -> Result<()> {
-        let current = match self.account()? {
-            Some(account) => account,
-            None => return Ok(()),
-        };
-        let key = Self::account_key(&current);
-        let path = self.account_file_path(&key);
-        if !path.is_file() {
-            let bytes = serde_json::to_vec_pretty(&current).map_err(|err| Error::Corrupt {
-                path: path.display().to_string(),
-                reason: err.to_string(),
-            })?;
-            write_atomic(&path, &bytes)?;
-        }
-        Ok(())
-    }
-
     /// Deletes the account and every cache tied to it. Missing files are fine: the goal
     /// is "gone".
     pub fn clear(&self) -> Result<()> {
-        let _ = std::fs::remove_file(self.account_path());
-        let _ = std::fs::remove_dir_all(self.accounts_dir());
-        let _ = std::fs::create_dir_all(self.accounts_dir());
+        let _lock = self.lock_accounts()?;
+        for path in [self.account_path(), self.root.join("accounts.json")] {
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(Error::io("clearing account", e));
+                }
+            }
+        }
+        std::fs::remove_dir_all(self.accounts_dir())
+            .map_err(|e| Error::io("clearing accounts", e))?;
+        std::fs::create_dir_all(self.accounts_dir())
+            .map_err(|e| Error::io("creating accounts", e))?;
         let _ = std::fs::remove_file(self.root.join("metadata.json"));
         let _ = std::fs::remove_dir_all(self.root.join("icons"));
         let _ = std::fs::create_dir_all(self.root.join("icons"));
@@ -432,10 +479,15 @@ impl Store {
 
     /// Marks the stored session as no longer usable; a missing account is not an error.
     pub fn mark_stale(&self) -> Result<()> {
-        if let Some(mut account) = self.account()? {
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
+        if let Some(mut account) = self.mirror()?.and_then(|file| file.account) {
             account.state = crate::account::AccountState::Stale;
             account.updated_at = now();
-            self.save(account)?;
+            if !account.effective_identity().trim().is_empty() {
+                self.write_record(&account)?;
+            }
+            self.write_mirror(account)?;
         }
         Ok(())
     }
@@ -480,53 +532,46 @@ impl Store {
         Ok(out)
     }
 
-    /// Moves a multi-account `accounts.json` (the layout this store replaced) aside,
-    /// keeping its newest record as the single account. Runs at most once: the legacy
-    /// file is renamed on success.
+    /// Import all legacy accounts before retiring the old list. Invalid input
+    /// is preserved in place. A failed import can be retried without losing rows.
     fn adopt_legacy_layout(&self) -> Result<()> {
         let legacy = self.root.join("accounts.json");
         if !legacy.is_file() || self.account_path().is_file() {
             return Ok(());
         }
-        let text = std::fs::read_to_string(&legacy)
-            .map_err(|err| Error::io(format!("reading {}", legacy.display()), err))?;
-        let parsed = serde_json::from_str::<LegacyAccountFile>(&text);
-        let moved = legacy.with_extension("json.legacy");
-        std::fs::rename(&legacy, &moved)
-            .map_err(|err| Error::io(format!("renaming {}", legacy.display()), err))?;
-        if let Ok(file) = parsed {
-            let mut accounts = file.accounts;
-            accounts.sort_by_key(|account| std::cmp::Reverse(account.updated_at));
-            if let Some(newest) = accounts.into_iter().next() {
-                tracing::info!(
-                    target: "wx-dump::remote",
-                    backup = %moved.display(),
-                    "adopted the newest of the legacy multi-account records"
-                );
-                self.save(newest)?;
+        let bytes = std::fs::read(&legacy).map_err(|e| Error::io("reading legacy accounts", e))?;
+        let mut rows = decode_record::<LegacyAccountFile>(&bytes)?.accounts;
+        rows.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        for row in &rows {
+            if !row.effective_identity().trim().is_empty()
+                && !self.account_file_path(&Self::account_key(row)).exists()
+            {
+                self.write_record(row)?;
             }
         }
-        Ok(())
+        if let Some(newest) = rows.into_iter().next() {
+            self.write_mirror(newest)?;
+        }
+        std::fs::rename(&legacy, legacy.with_extension("json.legacy"))
+            .map_err(|e| Error::io("archiving legacy accounts", e))
     }
 }
 
-/// Writes a small file atomically with `0600`, so an interrupted write cannot corrupt state.
+/// Same-directory replacement, unique even across concurrent threads. Tempfile
+/// creates private files on Unix and removes abandoned staging files on error.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     let parent = path
         .parent()
-        .ok_or_else(|| Error::Protocol(format!("{} has no parent", path.display())))?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state".to_owned());
-    let temp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    std::fs::write(&temp, bytes)
-        .map_err(|err| Error::io(format!("writing {}", temp.display()), err))?;
-    restrict(&temp, 0o600);
-    std::fs::rename(&temp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&temp);
-        Error::io(format!("replacing {}", path.display()), err)
-    })
+        .ok_or_else(|| Error::Protocol("invalid state directory".into()))?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| Error::io("staging state", e))?;
+    temp.write_all(bytes)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|e| Error::io("writing state", e))?;
+    temp.persist(path)
+        .map_err(|e| Error::io("replacing state", e.error))?;
+    Ok(())
 }
 
 /// Applies a permission mode on Unix; a no-op elsewhere.
@@ -583,12 +628,92 @@ mod tests {
     }
 
     #[test]
+    fn update_preserves_selection_and_rejects_stale_or_deleted_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let other = Store::at(store.root.clone()).unwrap();
+        let a = identified("A", "a", 10);
+        store.save_account(a.clone()).unwrap();
+        let first = store.versioned_snapshot().unwrap().2;
+        other.save_account(identified("B", "b", 10)).unwrap();
+        let second = other.versioned_snapshot().unwrap().2;
+        let changed = identified("changed", "a", 10);
+        store.update_existing(&a, &changed).unwrap();
+        assert_eq!(other.account().unwrap().unwrap().nick_name, "B");
+        assert_eq!(store.versioned_snapshot().unwrap().2, second);
+        assert!(store.update_existing(&a, &a).is_err());
+        other.select_account("a").unwrap();
+        let (current, _, revision) = store.versioned_snapshot().unwrap();
+        assert_eq!(current.unwrap(), changed);
+        assert_ne!(revision, first);
+        assert_ne!(revision, second);
+        other.delete_account_by_openid("a").unwrap();
+        assert!(store.update_existing(&changed, &a).is_err());
+        assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn independent_handles_serialize_competing_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let original = identified("initial", "a", 10);
+        store.save_account(original.clone()).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let successes = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|i| {
+                    let handle = Store::at(store.root.clone()).unwrap();
+                    let sync = &barrier;
+                    let expected = original.clone();
+                    scope.spawn(move || {
+                        sync.wait();
+                        handle
+                            .update_existing(&expected, &identified(&i.to_string(), "a", 10))
+                            .is_ok()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(successes, 1);
+        assert_eq!(
+            store.account().unwrap().unwrap(),
+            store.account_records().unwrap()[0].1
+        );
+    }
+
+    #[test]
+    fn migration_preserves_all_rows_and_rejects_ambiguous_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let a = identified("A", "a", 10);
+        let mut b = identified("B", "a", 20);
+        b.provider = Channel::Pcmgr;
+        b.identity = "pcmgr:42".into();
+        std::fs::write(
+            store.root.join("accounts.json"),
+            serde_json::json!({"accounts":[a,b]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(store.accounts().unwrap().len(), 2);
+        assert_eq!(store.account().unwrap().unwrap().nick_name, "B");
+        assert!(store.delete_account_by_openid("a").is_err());
+        assert_eq!(store.account_records().unwrap().len(), 2);
+        assert!(store.delete_account_in(Some(Channel::Pcmgr), "42").unwrap());
+        assert!(store.account().unwrap().is_none());
+        assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
     fn snapshot_is_read_only_and_follows_selection_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("remote")).unwrap();
         store.save(identified("A", "a", 10)).unwrap();
         assert_eq!(store.account_snapshot().unwrap().1.len(), 1);
-        assert_eq!(std::fs::read_dir(store.accounts_dir()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(store.accounts_dir()).unwrap().count(), 1);
         store.save_account(identified("B", "b", 20)).unwrap();
         assert!(store.select_account("a").unwrap());
         let reopened = Store::at(store.root.clone()).unwrap();
@@ -622,7 +747,7 @@ mod tests {
     fn deleting_a_mirror_only_account_does_not_require_a_mutating_list() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("remote")).unwrap();
-        store.save(identified("A", "a", 10)).unwrap();
+        store.write_mirror(identified("A", "a", 10)).unwrap();
         assert_eq!(store.account_snapshot().unwrap().1.len(), 1);
         assert!(store.delete_account_by_openid("a").unwrap());
         assert!(store.account_snapshot().unwrap().0.is_none());
@@ -711,19 +836,18 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_is_moved_aside_instead_of_being_lost() {
+    fn corrupt_mirror_blocks_writes_and_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("remote");
         let store = Store::at(root.clone()).unwrap();
         std::fs::write(root.join("account.json"), b"{not json").unwrap();
 
-        assert!(store.account().unwrap().is_none());
-        let backups: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().contains("corrupt"))
-            .collect();
-        assert_eq!(backups.len(), 1, "the unreadable file must be preserved");
+        assert!(store.account().is_err());
+        assert!(store.save_account(identified("new", "b", 2)).is_err());
+        assert_eq!(
+            std::fs::read(root.join("account.json")).unwrap(),
+            b"{not json"
+        );
     }
 
     #[cfg(unix)]
@@ -902,7 +1026,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("remote");
         let store = Store::at(root.clone()).unwrap();
-        store.save(identified("Solo", "owSOLO", 1)).unwrap();
+        store.write_mirror(identified("Solo", "owSOLO", 1)).unwrap();
         // No accounts/ records yet: first list must adopt the single account.
         assert_eq!(store.accounts().unwrap().len(), 1);
         assert_eq!(store.accounts().unwrap()[0].nick_name, "Solo");
