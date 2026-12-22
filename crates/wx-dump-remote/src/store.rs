@@ -50,7 +50,6 @@ struct AccountFile {
 /// The multi-account layout this store replaced; read once during migration.
 #[derive(Debug, Deserialize)]
 struct LegacyAccountFile {
-    #[serde(default)]
     accounts: Vec<Account>,
 }
 
@@ -285,6 +284,7 @@ impl Store {
     /// background write must never select a different account or undo deletion.
     pub(crate) fn update_existing(&self, expected: &Account, next: &Account) -> Result<()> {
         let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
         let (current, rows, _) = self.snapshot_locked()?;
         if !expected.same_person(next) || !rows.iter().any(|row| row == expected) {
             return Err(Error::Protocol(
@@ -331,34 +331,24 @@ impl Store {
     }
 
     fn snapshot_locked(&self) -> Result<(Option<Account>, Vec<Account>, String)> {
-        let mut revision = String::new();
-        let mut rows = Vec::new();
-        let current = match self.mirror()? {
-            Some(file) => {
-                if file.selection_revision.len() == 32
-                    && file
-                        .selection_revision
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit())
-                {
-                    revision = file.selection_revision;
-                }
-                file.account
-            }
-            None => {
-                // Match the old layout's choice without migrating on a status poll.
-                match std::fs::read(self.root.join("accounts.json")) {
-                    Ok(bytes) => {
-                        rows = decode_record::<LegacyAccountFile>(&bytes)?.accounts;
-                        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
-                        rows.first().cloned()
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(Error::io("reading legacy accounts", e)),
-                }
-            }
-        };
-        rows.extend(self.account_records()?.into_iter().map(|(_, row)| row));
+        let mirror = self.mirror()?;
+        let legacy = self.legacy_accounts()?.unwrap_or_default();
+        let mut rows: Vec<_> = self
+            .account_records()?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        let (current, revision) = Self::resolve_selection(mirror, &legacy, &rows);
+        // An interrupted import may have left both layouts. An existing record
+        // always wins over the old list, even if its clock was behind.
+        let known: std::collections::BTreeSet<_> = rows
+            .iter()
+            .map(|row| (row.provider.id(), row.effective_identity().to_owned()))
+            .collect();
+        rows.extend(legacy.into_iter().filter(|row| {
+            !known.contains(&(row.provider.id(), row.effective_identity().to_owned()))
+        }));
         if let Some(selected) = &current {
             rows.retain(|row| !row.same_person(selected));
             rows.insert(0, selected.clone());
@@ -532,28 +522,83 @@ impl Store {
         Ok(out)
     }
 
-    /// Import all legacy accounts before retiring the old list. Invalid input
-    /// is preserved in place. A failed import can be retried without losing rows.
-    fn adopt_legacy_layout(&self) -> Result<()> {
-        let legacy = self.root.join("accounts.json");
-        if !legacy.is_file() || self.account_path().is_file() {
-            return Ok(());
+    fn legacy_accounts(&self) -> Result<Option<Vec<Account>>> {
+        match std::fs::read(self.root.join("accounts.json")) {
+            Ok(bytes) => {
+                let mut rows = decode_record::<LegacyAccountFile>(&bytes)?.accounts;
+                rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+                Ok(Some(rows))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io("reading legacy accounts", e)),
         }
-        let bytes = std::fs::read(&legacy).map_err(|e| Error::io("reading legacy accounts", e))?;
-        let mut rows = decode_record::<LegacyAccountFile>(&bytes)?.accounts;
-        rows.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    }
+
+    fn resolve_selection(
+        mirror: Option<AccountFile>,
+        legacy: &[Account],
+        records: &[Account],
+    ) -> (Option<Account>, String) {
+        if let Some(file) = mirror {
+            let rev = file.selection_revision;
+            let valid = rev.len() == 32 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+            return (file.account, if valid { rev } else { String::new() });
+        }
+        let selected = legacy.first().map(|row| {
+            records
+                .iter()
+                .find(|old| old.same_person(row))
+                .unwrap_or(row)
+                .clone()
+        });
+        (selected, String::new())
+    }
+
+    /// Under the account lock, finish even an interrupted import. Retire the
+    /// old list before allowing mutations, so it cannot undo a later deletion.
+    fn adopt_legacy_layout(&self) -> Result<()> {
+        let Some(rows) = self.legacy_accounts()? else {
+            return Ok(());
+        };
+        let mirror = self.mirror()?;
+        let needs_mirror = mirror.is_none();
+        let mut records: Vec<_> = self
+            .account_records()?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+        records.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        let (selected, _) = Self::resolve_selection(mirror, &rows, &records);
+        let mut known: std::collections::BTreeSet<_> = records
+            .iter()
+            .map(|row| (row.provider.id(), row.effective_identity().to_owned()))
+            .collect();
         for row in &rows {
-            if !row.effective_identity().trim().is_empty()
-                && !self.account_file_path(&Self::account_key(row)).exists()
-            {
-                self.write_record(row)?;
+            let id = row.effective_identity();
+            if !id.trim().is_empty() && known.insert((row.provider.id(), id.to_owned())) {
+                // write_record checks for collisions after filename sanitization.
+                self.write_record(
+                    selected
+                        .as_ref()
+                        .filter(|s| s.same_person(row))
+                        .unwrap_or(row),
+                )?;
             }
         }
-        if let Some(newest) = rows.into_iter().next() {
-            self.write_mirror(newest)?;
+        if needs_mirror {
+            if let Some(row) = selected {
+                self.write_mirror(row)?;
+            }
         }
-        std::fs::rename(&legacy, legacy.with_extension("json.legacy"))
-            .map_err(|e| Error::io("archiving legacy accounts", e))
+        let legacy = self.root.join("accounts.json");
+        let mut archive = legacy.with_extension("json.legacy");
+        while archive
+            .try_exists()
+            .map_err(|e| Error::io("checking legacy archive", e))?
+        {
+            archive = legacy.with_extension(format!("json.legacy.{:032x}", rand::random::<u128>()));
+        }
+        std::fs::rename(&legacy, archive).map_err(|e| Error::io("archiving legacy accounts", e))
     }
 }
 
@@ -683,6 +728,76 @@ mod tests {
             store.account().unwrap().unwrap(),
             store.account_records().unwrap()[0].1
         );
+    }
+
+    #[test]
+    fn interrupted_import_keeps_selection_and_does_not_revive_deleted_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let a = identified("selected", "a", 1);
+        store.save(a.clone()).unwrap();
+        let rev = store.versioned_snapshot().unwrap().2;
+        let legacy = store.root.join("accounts.json");
+        let archive = store.root.join("accounts.json.legacy");
+        std::fs::write(&archive, b"prior archive").unwrap();
+        std::fs::write(&legacy, serde_json::json!({"accounts":[
+            identified("older copy", "a", 40), identified("B", "b", 20), identified("duplicate", "b", 10)
+        ]}).to_string()).unwrap();
+        let snapshot = store.versioned_snapshot().unwrap();
+        assert_eq!(snapshot.0, Some(a));
+        assert_eq!(snapshot.1.len(), 2);
+        assert!(legacy.exists());
+        assert_eq!(store.account_records().unwrap().len(), 1);
+        store.account().unwrap();
+        assert_eq!(store.versioned_snapshot().unwrap(), snapshot);
+        assert_eq!(snapshot.2, rev);
+        assert_eq!(std::fs::read(archive).unwrap(), b"prior archive");
+        assert!(!legacy.exists());
+        assert!(store.delete_account_by_openid("a").unwrap());
+        assert_eq!(store.account().unwrap().unwrap().nick_name, "B");
+        assert!(store.delete_account_by_openid("b").unwrap());
+        let again = Store::at(store.root.clone()).unwrap();
+        assert!(again.account().unwrap().is_none());
+        assert!(again.accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_update_imports_other_rows_and_preserves_existing_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let a = identified("current", "a", 1);
+        let b = identified("B", "b", 2);
+        store.write_record(&a).unwrap();
+        std::fs::write(
+            store.root.join("accounts.json"),
+            serde_json::json!({"accounts":[
+                identified("old", "a", 30), b, identified("C", "c", 1)
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(store.account_snapshot().unwrap().0, Some(a.clone()));
+        store
+            .update_existing(&b, &identified("updated", "b", 50))
+            .unwrap();
+        assert_eq!(store.account_records().unwrap().len(), 3);
+        assert_eq!(store.account().unwrap(), Some(a));
+        assert!(!store.root.join("accounts.json").exists());
+    }
+
+    #[test]
+    fn failed_import_preserves_conflicting_record_and_legacy_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let a = identified("selected", "a_b", 1);
+        store.save(a.clone()).unwrap();
+        let legacy = store.root.join("accounts.json");
+        let contents = serde_json::json!({"accounts":[identified("other", "a:b", 20)]}).to_string();
+        std::fs::write(&legacy, &contents).unwrap();
+        assert!(store.delete_account_by_openid("a_b").is_err());
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), contents);
+        assert_eq!(store.account_records().unwrap()[0].1, a);
+        assert_eq!(store.mirror().unwrap().unwrap().account, Some(a));
     }
 
     #[test]
