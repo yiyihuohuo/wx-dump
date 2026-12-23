@@ -834,7 +834,8 @@ fn now() -> i64 {
 #[cfg(feature = "remote")]
 fn remote_routes() -> Router<AppState> {
     Router::new()
-        .route("/ilink/status", get(ilink_status))`n        .route("/ilink/account/launch-context", get(ilink_launch_context))
+        .route("/ilink/status", get(ilink_status))
+        .route("/ilink/account/launch-context", get(ilink_launch_context))
         .route("/ilink/channels", get(ilink_channels))
         .route("/ilink/accounts", get(ilink_accounts))
         .route("/ilink/account", delete(ilink_account_delete))
@@ -865,7 +866,8 @@ mod remote_impl {
         Remote::open()
     }
 
-    /// The one remembered account, in the shape every caller reads. `null` when none.
+    /// The one remembered account, in the shape every caller reads. 
+ull` when none.
     fn account_json(account: &wx_dump_remote::Account, current: bool) -> Value {
         let mut out = json!({
             "nickName": account.nick_name,
@@ -1774,7 +1776,7 @@ mod remote_impl {
 
 #[cfg(feature = "remote")]
 use remote_impl::{
-    account_delete as ilink_account_delete, account_delete_one as ilink_account_delete_one,
+    account_delete as ilink_account_delete, account_delete_one as ilink_account_delete_one, launch_context as ilink_launch_context,
     account_keepalive as ilink_account_keepalive, account_select as ilink_account_select,
     accounts as ilink_accounts, channels as ilink_channels, download as ilink_download,
     icon as ilink_icon, info as ilink_info, login_check as ilink_login_check,
