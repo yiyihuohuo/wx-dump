@@ -834,7 +834,7 @@ fn now() -> i64 {
 #[cfg(feature = "remote")]
 fn remote_routes() -> Router<AppState> {
     Router::new()
-        .route("/ilink/status", get(ilink_status))
+        .route("/ilink/status", get(ilink_status))`n        .route("/ilink/account/launch-context", get(ilink_launch_context))
         .route("/ilink/channels", get(ilink_channels))
         .route("/ilink/accounts", get(ilink_accounts))
         .route("/ilink/account", delete(ilink_account_delete))
@@ -1023,6 +1023,39 @@ mod remote_impl {
         }
     }
 
+    /// Returns the current account context required by the host launcher.
+    /// The storage layout remains private to wx-dump. The response is scoped to
+    /// the selected account and carries the selection revision for stale checks.
+    pub(super) async fn launch_context() -> Response {
+        match tokio::task::spawn_blocking(|| {
+            let remote = client()?;
+            let (account, _, revision) = remote.store().versioned_snapshot()?;
+            let account = account.ok_or_else(|| wx_dump_remote::Error::NotLoggedIn("no selected account".to_owned()))?;
+            if account.state != wx_dump_remote::AccountState::Online {
+                return Err(wx_dump_remote::Error::SessionExpired("selected account is not online".to_owned()));
+            }
+            let session = account.session.clone().ok_or_else(|| wx_dump_remote::Error::SessionExpired("selected account has no session".to_owned()))?;
+            Ok::<_, wx_dump_remote::Error>(json!({
+                "identity": account.effective_identity(),
+                "provider": account.provider.id(),
+                "selectionRevision": revision,
+                "expiresAt": session.credentials.as_ref().map(|c| c.expires_at).unwrap_or(0),
+                "account": {
+                    "nickName": account.nick_name,
+                    "avatar": account.avatar,
+                    "openid": account.openid,
+                    "identity": account.identity,
+                    "provider": account.provider.id(),
+                    "device": account.device,
+                    "session": session,
+                }
+            }))
+        }).await {
+            Ok(Ok(data)) => success("ilink account launch-context", data),
+            Ok(Err(err)) => remote_failure("ilink account launch-context", &err),
+            Err(err) => internal_error("ilink account launch-context", &err.to_string()),
+        }
+    }
     pub(super) async fn account_delete() -> Response {
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
