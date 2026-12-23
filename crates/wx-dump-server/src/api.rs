@@ -117,7 +117,7 @@ async fn capabilities() -> Response {
                 "keepalive": true,
                 "accountHealth": true,
                 "launchLease": true,
-                "search": false,
+                "search": true,
                 "export": true,
                 "events": true,
             },
