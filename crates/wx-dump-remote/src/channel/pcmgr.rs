@@ -1065,6 +1065,8 @@ mod tests {
             client_guid: String::new(),
             identity: Default::default(),
             cookies: Vec::new(),
+            auth_code: None,
+            credentials: None,
             started_at: 0,
             expires_in: 1,
         };

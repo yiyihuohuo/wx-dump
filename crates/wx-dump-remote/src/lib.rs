@@ -66,6 +66,66 @@ const ENRICH_BUDGET: usize = 40;
 const RECENT_PAGE_MAX: u32 = 100;
 const DEFAULT_KEEPALIVE_AHEAD_SECS: i64 = 240;
 
+/// The reference rotates the native iLink session at most every 18 hours.
+const ILINK_RENEW_AGE_SECS: i64 = 18 * 60 * 60;
+/// Bounded retries for transient network failures in the native transport
+/// (`Post ...: EOF` on the first confirm).
+const LOGIN_BUFFER_ATTEMPTS: u32 = 3;
+
+/// Fetches a login buffer, retrying transient transport failures only.
+///
+/// A refusal from the service (for example PC Manager `code 1`) is returned at
+/// once: retrying a rejected ticket only hammers the upstream.
+fn login_buffer_with_retry(
+    channel: Channel,
+    credentials: &crate::session::Credentials,
+    device: &str,
+) -> Result<String> {
+    let mut attempt = 0u32;
+    loop {
+        match channel::login_buffer(channel, credentials, device) {
+            Ok(buffer) => return Ok(buffer),
+            Err(err)
+                if attempt + 1 < LOGIN_BUFFER_ATTEMPTS && matches!(err, Error::Network(_)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(400 * u64::from(attempt)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// The iLink app id a login buffer was minted for.
+///
+/// The PC Manager buffer names its own app id (`ilinkapp_0600000acbd321`);
+/// the other channels use the desktop client app id.
+fn manual_auth_app_id(provider: Channel, auth_buffer: &str) -> String {
+    if provider == Channel::Pcmgr {
+        ilink::auth::login_buffer_app_id(auth_buffer)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| crate::session::ILINK_APP_ID.to_owned())
+    } else {
+        crate::session::ILINK_APP_ID.to_owned()
+    }
+}
+
+/// Whether the stored iLink session is due for an AutoAuth rotation.
+fn ilink_renewal_due(session: &crate::session::Session, account: &Account, now: i64) -> bool {
+    if !session.is_usable()
+        || session.auto_auth_key.is_empty()
+        || session.auto_auth_enc_key.is_empty()
+    {
+        return false;
+    }
+    let base = if session.update_time > 0 {
+        session.update_time
+    } else {
+        account.last_refresh_at
+    };
+    base > 0 && now.saturating_sub(base) >= ILINK_RENEW_AGE_SECS
+}
+
 static KEEPALIVE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 
 fn keepalive_lock(openid: &str) -> Arc<Mutex<()>> {
@@ -545,8 +605,25 @@ impl Remote {
     /// Polls one session; a confirmed scan is finalized into the stored account on the spot.
     ///
     /// The exchange (tokens, login buffer, ManualAuth) runs once here, so a caller that sees
-    /// `Authorized` can immediately read the account and find the new session.
+    /// `Authorized` can immediately read the account and find the new session. If a later
+    /// step fails after the one-time code was exchanged, the pending session keeps the
+    /// credentials so the next poll retries only the missing tail.
     pub fn poll(&self, session: &LoginSession) -> Result<LoginStatus> {
+        // The reference PollQRCode returns the cached authorization once the
+        // code has been consumed, so a retry never long-polls or re-sends it.
+        if let (Some(code), Some(_)) = (&session.auth_code, &session.credentials) {
+            if let Err(err) = self.finalize_login(session, code) {
+                return Err(Error::Upstream(format!(
+                    "login confirmed, but exchanging it failed: {err}"
+                )));
+            }
+            self.store.forget_pending(&session.session_id);
+            self.release_unused_session_subscription(session);
+            return Ok(LoginStatus::Authorized {
+                code: code.clone(),
+                login_id: None,
+            });
+        }
         // The App Store gateway accepts the hand-back only while a subscribe
         // connection registered to this device guid is online. Reconnect here
         // as well, because a resumed pending login may be polled by a new
@@ -565,11 +642,10 @@ impl Remote {
                 Ok(()) => self.finalize_login(&scanned, code),
                 Err(err) => Err(err),
             };
-            // The scan is spent either way; swallowing the failure would show "logged in"
-            // while the stored account stays the old one.
+            // Keep the pending session on failure: finalize_login caches the
+            // exchanged credentials, so a retry does not spend the one-time
+            // authorization code again.
             if let Err(err) = result {
-                self.store.forget_pending(&session.session_id);
-                self.release_unused_session_subscription(session);
                 return Err(Error::Upstream(format!(
                     "login confirmed, but exchanging it failed: {err}"
                 )));
@@ -586,12 +662,38 @@ impl Remote {
 
     /// Turns a confirmed scan into the stored account: credentials, profile, buffer, ManualAuth.
     fn finalize_login(&self, session: &LoginSession, code: &str) -> Result<()> {
-        let mut credentials = channel::exchange(session.product, code, session)?;
+        let mut staged = session.clone();
+        let credentials = if let Some(credentials) = staged.credentials.clone() {
+            credentials
+        } else {
+            let credentials = channel::exchange(session.product, code, session)?;
+            // The authorization code is one-time. Cache the exchanged
+            // credentials in the pending session before any further network
+            // work so a transient buffer failure can be retried without it.
+            staged.auth_code = Some(code.to_owned());
+            staged.credentials = Some(credentials.clone());
+            self.store.remember_pending(&staged)?;
+            credentials
+        };
+        let mut credentials = credentials;
         let profile = channel::hydrate(session.product, &mut credentials)?;
+        if staged.credentials.as_ref() != Some(&credentials) {
+            staged.credentials = Some(credentials.clone());
+            self.store.remember_pending(&staged)?;
+        }
         // A login buffer is one-shot. ManualAuth redeems the first ticket to
         // establish the dump session; WMPF needs a second, untouched ticket.
-        let auth_buffer = channel::login_buffer(session.product, &credentials, "default")?;
-        let manual = ilink::auth::manual_auth(&auth_buffer, "default");
+        let auth_buffer = login_buffer_with_retry(session.product, &credentials, "default")?;
+        let app_id = manual_auth_app_id(session.product, &auth_buffer);
+        let outcome = ilink::auth::manual_auth_for_app(&auth_buffer, "default", &app_id)?;
+        let launch_buffer = match login_buffer_with_retry(session.product, &credentials, "default") {
+            Ok(buffer) => buffer,
+            Err(err) if session.product == Channel::Pcmgr => {
+                let _ = err;
+                String::new()
+            }
+            Err(err) => return Err(err),
+        };
         let (identity, openid) = channel::identity(session.product, &credentials);
         let now = store::now();
         let next_check_at = next_check_after(
@@ -600,35 +702,11 @@ impl Remote {
             now,
             DEFAULT_KEEPALIVE_AHEAD_SECS,
         );
-        let ilink_session = match manual {
-            Ok(outcome) => {
-                let launch_buffer =
-                    match channel::login_buffer(session.product, &credentials, "default") {
-                        Ok(buffer) => buffer,
-                        Err(_) if session.product == Channel::Pcmgr => String::new(),
-                        Err(err) => return Err(err),
-                    };
-                let mut value = outcome.session;
-                value.provider = session.product;
-                value.credentials = Some(credentials);
-                value.login_buffer = auth_buffer;
-                value.launch_buffer = launch_buffer;
-                value
-            }
-            // PC Manager can still launch WMPF from its freshly fetched buffer
-            // when the iLink ManualAuth exchange is refused. Keep the account
-            // selected and launchable; runtime transfer reports the missing
-            // iLink session until a later login establishes one.
-            Err(_) if session.product == Channel::Pcmgr => {
-                let mut value = Session::default();
-                value.provider = session.product;
-                value.credentials = Some(credentials);
-                value.login_buffer = auth_buffer.clone();
-                value.launch_buffer = auth_buffer;
-                value
-            }
-            Err(err) => return Err(err),
-        };
+        let mut ilink_session = outcome.session;
+        ilink_session.provider = session.product;
+        ilink_session.credentials = Some(credentials);
+        ilink_session.login_buffer = auth_buffer;
+        ilink_session.launch_buffer = launch_buffer;
         let account = Account {
             provider: session.product,
             identity,
@@ -667,7 +745,180 @@ impl Remote {
         })?;
         // A manual check ignores the background retry backoff: the user asked now.
         self.keepalive_account(&mut account, ahead_secs)?;
+        if !account.session.as_ref().is_some_and(Session::is_usable) {
+            let expected = account.clone();
+            if let Err(err) = self.rebuild_session_inner(&mut account, &expected) {
+                self.record_session_error(&expected, &mut account, &err);
+                return Err(err);
+            }
+        }
         Ok(account)
+    }
+
+    /// Re-establishes the selected account's iLink session from a fresh login
+    /// buffer without a new scan. Used by runtime transfer after the stored
+    /// session was found missing or rejected by the service.
+    pub fn rebuild_ilink_session(&self) -> Result<Account> {
+        let current = self.store.account()?.ok_or_else(|| {
+            Error::InvalidArgument("no signed-in account to rebuild".to_owned())
+        })?;
+        let account_lock = keepalive_lock(&keepalive_key(&current));
+        let _guard = account_lock.lock().unwrap_or_else(|err| err.into_inner());
+        let mut account = self.store.account()?.ok_or_else(|| {
+            Error::InvalidArgument("no signed-in account to rebuild".to_owned())
+        })?;
+        if account.state == AccountState::Stale {
+            return Err(Error::SessionExpired(
+                "the account requires a new scan".to_owned(),
+            ));
+        }
+        let expected = account.clone();
+        if let Err(err) = self.rebuild_session_inner(&mut account, &expected) {
+            self.record_session_error(&expected, &mut account, &err);
+            return Err(err);
+        }
+        Ok(account)
+    }
+
+    /// Persists a failed session recovery without marking the account stale:
+    /// a refused buffer or transport failure does not prove the credentials
+    /// were revoked (the reference keeps them for the next retry).
+    fn record_session_error(&self, expected: &Account, account: &mut Account, err: &Error) {
+        let checked_at = store::now();
+        account.last_checked_at = checked_at;
+        account.last_error_code = err.code().to_owned();
+        account.last_error = err.to_string();
+        account.last_error_at = checked_at;
+        account.next_check_at = keepalive_retry_at_after(err, account);
+        account.updated_at = checked_at;
+        let _ = self.store.update_existing(expected, account);
+    }
+
+    fn rebuild_session_inner(&self, account: &mut Account, expected: &Account) -> Result<()> {
+        let credentials = account
+            .session
+            .as_ref()
+            .and_then(|session| session.credentials.clone())
+            .ok_or_else(|| {
+                Error::InvalidArgument("account has no channel credentials".to_owned())
+            })?;
+        self.rebuild_session_with_credentials(account, expected, &credentials)
+    }
+
+    /// Fetches a fresh login buffer, runs ManualAuth with the ticket's own app
+    /// id and replaces the stored iLink session. Mirrors the reference retry
+    /// after a ManualAuth rejection (-10) and the matching `manual_auth_for_app`
+    /// packet layout.
+    fn rebuild_session_with_credentials(
+        &self,
+        account: &mut Account,
+        expected: &Account,
+        credentials: &crate::session::Credentials,
+    ) -> Result<()> {
+        if account.state == AccountState::Stale {
+            return Err(Error::SessionExpired(
+                "the account requires a new scan".to_owned(),
+            ));
+        }
+        let provider = credentials.provider;
+        let device = if account.device.trim().is_empty() {
+            "default"
+        } else {
+            account.device.trim()
+        };
+        let auth_buffer = login_buffer_with_retry(provider, credentials, device)?;
+        let app_id = manual_auth_app_id(provider, &auth_buffer);
+        let outcome = ilink::auth::manual_auth_for_app(&auth_buffer, device, &app_id)?;
+        let old_launch = account
+            .session
+            .as_ref()
+            .map(|session| session.launch_buffer.clone())
+            .unwrap_or_default();
+        let launch_buffer = match login_buffer_with_retry(provider, credentials, device) {
+            Ok(buffer) => buffer,
+            Err(_) => old_launch,
+        };
+        let mut session = outcome.session;
+        session.provider = provider;
+        session.credentials = Some(credentials.clone());
+        session.login_buffer = auth_buffer;
+        session.launch_buffer = launch_buffer;
+        let checked_at = store::now();
+        account.session = Some(session);
+        account.state = AccountState::Online;
+        account.last_refresh_at = checked_at;
+        account.last_checked_at = checked_at;
+        account.next_check_at = next_check_after(
+            provider,
+            credentials,
+            checked_at,
+            DEFAULT_KEEPALIVE_AHEAD_SECS,
+        );
+        account.updated_at = checked_at;
+        account.last_error.clear();
+        account.last_error_code.clear();
+        account.last_error_at = 0;
+        self.store.update_existing(expected, account)
+    }
+
+    /// Rotates the native iLink session with AutoAuth before it goes stale;
+    /// if the rotation is refused, falls back to a fresh login buffer once.
+    fn renew_ilink_session(
+        &self,
+        account: &mut Account,
+        expected: &Account,
+        session: &crate::session::Session,
+    ) -> Result<()> {
+        let credentials = session
+            .credentials
+            .clone()
+            .or_else(|| {
+                account
+                    .session
+                    .as_ref()
+                    .and_then(|value| value.credentials.clone())
+            })
+            .ok_or_else(|| {
+                Error::InvalidArgument("account has no channel credentials".to_owned())
+            })?;
+        match ilink::auth::auto_auth(session) {
+            Ok(mut renewed) => {
+                let mut checkpoint = session.clone();
+                checkpoint.previous = None;
+                renewed.previous = Some(Box::new(checkpoint));
+                renewed.provider = account.provider;
+                renewed.credentials = Some(credentials);
+                renewed.login_buffer = session.login_buffer.clone();
+                renewed.launch_buffer = session.launch_buffer.clone();
+                let checked_at = store::now();
+                account.session = Some(renewed);
+                account.state = AccountState::Online;
+                account.last_refresh_at = checked_at;
+                account.last_checked_at = checked_at;
+                if account.next_check_at == 0
+                    || account.next_check_at > checked_at + ILINK_RENEW_AGE_SECS
+                {
+                    account.next_check_at = checked_at + ILINK_RENEW_AGE_SECS;
+                }
+                account.updated_at = checked_at;
+                account.last_error.clear();
+                account.last_error_code.clear();
+                account.last_error_at = 0;
+                self.store.update_existing(expected, account)
+            }
+            Err(err) => {
+                match self.rebuild_session_with_credentials(account, expected, &credentials) {
+                    Ok(()) => Ok(()),
+                    Err(recovery) => {
+                        let failure = Error::Upstream(format!(
+                            "iLink renewal failed: {err}; fresh login buffer recovery failed: {recovery}"
+                        ));
+                        self.record_session_error(expected, account, &failure);
+                        Err(failure)
+                    }
+                }
+            }
+        }
     }
 
     /// Renews every remembered account that is due, four at a time.
@@ -769,101 +1020,120 @@ impl Remote {
             return Ok(());
         }
         let provider = credentials.provider;
-        if !channel::due(provider, &credentials, now, ahead_secs) {
+        let credential_due = channel::due(provider, &credentials, now, ahead_secs);
+        let ilink_due = ilink_renewal_due(&session, account, now);
+        if !credential_due && !ilink_due {
             // Nothing to do yet; the server checks often and refreshes early,
             // not on a fixed "rotate every tick" schedule.
             return Ok(());
         }
-        // The channel knows its own renewal chain (App Store: refresh, then one
-        // signed check-login when the gateway wraps the rejection with -109).
-        let expected = account.clone();
-        let original_expires_at = credentials.expires_at;
-        let original_access = credentials.access_token.clone();
-        let original_refresh = credentials.refresh_token.clone();
-        if let Err(err) = channel::refresh(provider, &mut credentials) {
-            // Only a definitive credential rejection marks the account expired;
-            // a network or proxy failure says nothing about the session.
-            let checked_at = store::now();
-            let stale = definitive_credential_failure(&err);
-            if stale {
-                account.state = AccountState::Stale;
-            }
-            account.last_checked_at = checked_at;
-            account.last_error_code = err.code().to_owned();
-            account.last_error = err.to_string();
-            account.last_error_at = checked_at;
-            account.next_check_at = keepalive_retry_at_after(&err, account);
-            account.updated_at = checked_at;
-            // Best effort: if a re-scan replaced this record during the network
-            // call, that newer record must win and its health stays intact.
-            let _ = self.store.update_existing(&expected, account);
-            if stale {
-                if let Some((provider, guid)) = account_subscription_target(account) {
-                    self.release_unused_device_subscription(provider, &guid);
+        if credential_due {
+            // The channel knows its own renewal chain (App Store: refresh, then one
+            // signed check-login when the gateway wraps the rejection with -109).
+            let expected = account.clone();
+            let original_expires_at = credentials.expires_at;
+            let original_access = credentials.access_token.clone();
+            let original_refresh = credentials.refresh_token.clone();
+            if let Err(err) = channel::refresh(provider, &mut credentials) {
+                // Only a definitive credential rejection marks the account expired;
+                // a network or proxy failure says nothing about the session.
+                let checked_at = store::now();
+                let stale = definitive_credential_failure(&err);
+                if stale {
+                    account.state = AccountState::Stale;
                 }
+                account.last_checked_at = checked_at;
+                account.last_error_code = err.code().to_owned();
+                account.last_error = err.to_string();
+                account.last_error_at = checked_at;
+                account.next_check_at = keepalive_retry_at_after(&err, account);
+                account.updated_at = checked_at;
+                // Best effort: if a re-scan replaced this record during the network
+                // call, that newer record must win and its health stays intact.
+                let _ = self.store.update_existing(&expected, account);
+                if stale {
+                    if let Some((provider, guid)) = account_subscription_target(account) {
+                        self.release_unused_device_subscription(provider, &guid);
+                    }
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        // Only a moved expiry or rotated token counts as a renewal;
-        // confirmation-only probes preserve the existing credential state and
-        // schedule without rewriting.
-        let renewed = credentials.expires_at != original_expires_at
-            || credentials.access_token != original_access
-            || credentials.refresh_token != original_refresh;
+            // Only a moved expiry or rotated token counts as a renewal;
+            // confirmation-only probes preserve the existing credential state and
+            // schedule without rewriting.
+            let renewed = credentials.expires_at != original_expires_at
+                || credentials.access_token != original_access
+                || credentials.refresh_token != original_refresh;
 
-        // A re-scan during the network call must win: its account and credentials
-        // are newer than the ones this refresh rotated.
-        if !self.account_unchanged(account)? {
-            return Err(Error::Protocol(
-                "the account changed during renewal; the rotated credentials were discarded"
-                    .to_owned(),
-            ));
-        }
+            // A re-scan during the network call must win: its account and credentials
+            // are newer than the ones this refresh rotated.
+            if !self.account_unchanged(account)? {
+                return Err(Error::Protocol(
+                    "the account changed during renewal; the rotated credentials were discarded"
+                        .to_owned(),
+                ));
+            }
 
-        let checked_at = store::now();
-        let next_check_at = next_check_after(provider, &credentials, checked_at, ahead_secs);
-        if !renewed && account.state == AccountState::Online {
-            if account.last_checked_at != checked_at
-                || account.next_check_at != next_check_at
-                || !account.last_error.is_empty()
-                || !account.last_error_code.is_empty()
-            {
+            let checked_at = store::now();
+            let next_check_at = next_check_after(provider, &credentials, checked_at, ahead_secs);
+            if !renewed && account.state == AccountState::Online {
+                if account.last_checked_at != checked_at
+                    || account.next_check_at != next_check_at
+                    || !account.last_error.is_empty()
+                    || !account.last_error_code.is_empty()
+                {
+                    account.last_checked_at = checked_at;
+                    account.next_check_at = next_check_at;
+                    account.last_error.clear();
+                    account.last_error_code.clear();
+                    account.last_error_at = 0;
+                    let _ = self.store.update_existing(&expected, account);
+                }
+            } else {
+                // Save the rotated credentials BEFORE doing any further network work.
+                // A later buffer or session failure must never lose the new access token.
+                let mut session = account.session.take().ok_or_else(|| {
+                    Error::InvalidArgument("account has no iLink session".to_owned())
+                })?;
+                if renewed {
+                    // Keep the pre-rotation snapshot so a failed call can recover without
+                    // scanning again. Nested checkpoints are flattened to one level.
+                    let mut checkpoint = session.clone();
+                    checkpoint.previous = None;
+                    session.previous = Some(Box::new(checkpoint));
+                }
+                session.credentials = Some(credentials.clone());
+                account.session = Some(session);
+                account.state = AccountState::Online;
+                account.last_refresh_at = checked_at;
                 account.last_checked_at = checked_at;
                 account.next_check_at = next_check_at;
                 account.last_error.clear();
                 account.last_error_code.clear();
                 account.last_error_at = 0;
-                let _ = self.store.update_existing(&expected, account);
+                account.updated_at = checked_at;
+                // Official token keepalive does not obtain a new iLink login buffer.
+                // Buffer recovery happens on demand, when a protocol call needs it.
+                self.store.update_existing(&expected, account)?;
             }
-            return Ok(());
         }
 
-        // Save the rotated credentials BEFORE doing any further network work.
-        // A later buffer failure must never lose the new access token.
-        let mut session = account
-            .session
-            .take()
-            .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
-        if renewed {
-            // Keep the pre-rotation snapshot so a failed call can recover without
-            // scanning again. Nested checkpoints are flattened to one level.
-            let mut checkpoint = session.clone();
-            checkpoint.previous = None;
-            session.previous = Some(Box::new(checkpoint));
+        // The native iLink session has its own lifetime; rotate it with
+        // AutoAuth independently of the OAuth/credential renewal schedule.
+        let current_session = account.session.clone();
+        if let Some(current_session) = current_session {
+            if current_session.is_usable()
+                && ilink_renewal_due(&current_session, account, store::now())
+            {
+                let expected = account.clone();
+                if let Err(err) =
+                    self.renew_ilink_session(account, &expected, &current_session)
+                {
+                    return Err(err);
+                }
+            }
         }
-        session.credentials = Some(credentials);
-        account.session = Some(session);
-        account.state = AccountState::Online;
-        account.last_refresh_at = checked_at;
-        account.last_checked_at = checked_at;
-        account.next_check_at = next_check_at;
-        account.last_error.clear();
-        account.last_error_code.clear();
-        account.last_error_at = 0;
-        account.updated_at = checked_at;
-        // Official token keepalive does not obtain a new iLink login buffer.
-        // Buffer recovery happens on demand, when a protocol call needs it.
-        self.store.update_existing(&expected, account)
+        Ok(())
     }
 
     /// Whether the stored record is still the one this refresh started from.
@@ -1345,6 +1615,7 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     fn remote() -> (tempfile::TempDir, Remote) {
         let dir = tempfile::tempdir().unwrap();
@@ -1540,6 +1811,48 @@ mod tests {
         }
         // Not due means no network and no rewrite: every account is still there.
         assert_eq!(remote.accounts().unwrap().len(), Channel::all().len());
+    }
+
+    #[test]
+    fn ilink_renewal_follows_the_reference_eighteen_hour_rule() {
+        let now = store::now();
+        let account = due_account(Channel::Pcmgr);
+        let mut session = usable_account(Channel::Pcmgr).session.unwrap();
+        session.update_time = now;
+        session.expire_time = 86_400;
+        session.auto_auth_key = "aa".to_owned();
+        session.auto_auth_enc_key = "bb".to_owned();
+        assert!(!ilink_renewal_due(&session, &account, now));
+        assert!(!ilink_renewal_due(
+            &session,
+            &account,
+            now + ILINK_RENEW_AGE_SECS - 1
+        ));
+        assert!(ilink_renewal_due(
+            &session,
+            &account,
+            now + ILINK_RENEW_AGE_SECS
+        ));
+        session.auto_auth_key.clear();
+        assert!(!ilink_renewal_due(&session, &account, now + 20 * 86_400));
+    }
+
+    #[test]
+    fn manual_auth_app_id_uses_the_pc_manager_tickets_app_id() {
+        let app = b"ilinkapp_0600000acbd321";
+        let mut raw = Vec::new();
+        raw.push(0x12);
+        raw.push(app.len() as u8);
+        raw.extend_from_slice(app);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert_eq!(
+            manual_auth_app_id(Channel::Pcmgr, &encoded),
+            "ilinkapp_0600000acbd321"
+        );
+        assert_eq!(
+            manual_auth_app_id(Channel::Appstore, &encoded),
+            crate::session::ILINK_APP_ID
+        );
     }
 
     #[test]

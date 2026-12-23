@@ -16,7 +16,8 @@ use crate::ilink::hybrid::HybridCrypto;
 use crate::ilink::mmtls::MmtlsChannel;
 use crate::pb;
 use crate::session::{
-    hex_decode, hex_encode, Session, ILINK_APP_ID, ILINK_CLIENT_VERSION, SVR_STATIC_PUB_KEY,
+    hex_decode, hex_encode, Session, ILINK_APP_ID, ILINK_CLIENT_VERSION, SESSION_TYPE,
+    SVR_STATIC_PUB_KEY,
 };
 
 /// ManualAuth endpoint, addressed by CGI 3453 in the packet header.
@@ -26,10 +27,8 @@ const PATH_AUTO_AUTH: &str = "/ilink/ilinkapp/sys/ilinkapp_autoauth";
 
 /// Hard-device class the reference client reports (request field 4).
 const HARD_DEV_TYPE: u32 = 4;
-/// App/protocol version the request carries in field 2 (the reference's `appVersion`).
-const APP_VERSION: u32 = 1901;
-/// Field 8 of the auth request: the shared-protocol client id.
-const AUTH_CLIENT_ID: u32 = 6;
+/// Auth request flavour of the login-buffer exchange (field 2).
+const AUTH_REQUEST_TYPE: u32 = 1901;
 /// Renewal scene, as the reference client sends it.
 const AUTO_AUTH_SCENE: u32 = 0x76d;
 
@@ -46,20 +45,24 @@ pub struct AuthOutcome {
 /// `device_key` derives the device fingerprint, so re-signing the same account presents the
 /// same device the server already knows.
 pub fn manual_auth(login_buffer: &str, device_key: &str) -> Result<AuthOutcome> {
-    let raw = base64::engine::general_purpose::STANDARD
+    manual_auth_for_app(login_buffer, device_key, ILINK_APP_ID)
+}
+
+/// Same exchange, but with the iLink app id taken from the ticket instead of the
+/// hardcoded PC-client app id. The decoded login buffer carries its own app id
+/// (field 2); the PC Manager channel mints `ilinkapp_0600000acbd321`, and the
+/// service rejects a packet whose envelope names a different app.
+pub fn manual_auth_for_app(
+    login_buffer: &str,
+    device_key: &str,
+    app_id: &str,
+) -> Result<AuthOutcome> {
+    let verify_buffer = base64::engine::general_purpose::STANDARD
         .decode(login_buffer.trim())
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(login_buffer.trim()))
         .map_err(|err| Error::Protocol(format!("the login buffer is not valid base64: {err}")))?;
-    // The buffer is `{ticket, device id, host app id}`: the ticket is what the auth
-    // request redeems, and the device id is what the WPKG header must present.
-    let buffer = parse_login_buffer(&raw)?;
-    if buffer.ticket.is_empty() || buffer.device.is_empty() {
-        return Err(Error::Protocol(
-            "the login buffer carries no ticket or device id".to_owned(),
-        ));
-    }
-    let app_device = crate::session::device_id_from_key(device_key);
-    let plain = manual_auth_request(&app_device, &buffer.ticket);
+    let device_id = crate::session::device_id_from_key(device_key);
+    let plain = manual_auth_request(&device_id, &verify_buffer);
 
     // The WPKG transport expects the plaintext LZ4-compressed before hybrid sealing.
     let body = envelope::lz4_literal_block(&plain);
@@ -67,9 +70,9 @@ pub fn manual_auth(login_buffer: &str, device_key: &str) -> Result<AuthOutcome> 
     let mut hybrid = HybridCrypto::new(&svr_key, &[]);
     let sealed = hybrid.seal(&body)?;
 
-    // Auth packets carry the buffer's device id, not the app id: the reference client
-    // stamps WPKG field 24 from the buffer and the service rejects anything else.
-    let packet = envelope::wrap_packet_with_bytes(&sealed, 0, &buffer.device, &[], 17, 3453, 1);
+    // The WPKG envelope names the app id the login buffer was minted for
+    // (field 2 of the buffer), not the hardcoded desktop client id.
+    let packet = envelope::wrap_packet_with(&sealed, 0, app_id, &[], 17, 3453, 1);
 
     let mut channel = MmtlsChannel::connect(crate::session::DEFAULT_HOST)?;
     let response = channel.post(PATH_MANUAL_AUTH, &packet)?;
@@ -98,10 +101,9 @@ pub fn manual_auth(login_buffer: &str, device_key: &str) -> Result<AuthOutcome> 
     }
 
     let mut session = Session {
-        // The service ties the session to the device id the buffer was minted for.
-        device_id: hex_encode(&buffer.device),
+        device_id: hex_encode(&device_id),
         svr_static_pub_key: SVR_STATIC_PUB_KEY.to_owned(),
-        ilink_app_id: ILINK_APP_ID.to_owned(),
+        ilink_app_id: app_id.to_owned(),
         ..Session::default()
     };
 
@@ -230,97 +232,59 @@ pub fn auto_auth(session: &Session) -> Result<Session> {
     Ok(renewed)
 }
 
-/// Fields of a login buffer the auth exchange needs.
-struct LoginBufferInfo {
-    ticket: Vec<u8>,
-    device: Vec<u8>,
-    host_app_id: Vec<u8>,
-}
-
-/// Decodes the top-level length-delimited fields of a login buffer.
-fn parse_login_buffer(raw: &[u8]) -> Result<LoginBufferInfo> {
-    let mut info = LoginBufferInfo {
-        ticket: Vec::new(),
-        device: Vec::new(),
-        host_app_id: Vec::new(),
-    };
+/// iLink app id named by a login buffer (field 2, for example PC Manager's
+/// `ilinkapp_0600000acbd321`). Returns `None` when the buffer is not readable.
+pub fn login_buffer_app_id(login_buffer: &str) -> Option<String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(login_buffer.trim())
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(login_buffer.trim()))
+        .ok()?;
     let mut at = 0usize;
     while at < raw.len() {
-        let key = read_varint(raw, &mut at)
-            .ok_or_else(|| Error::Protocol("the login buffer is truncated".to_owned()))?;
+        let key = read_varint(&raw, &mut at)?;
         let field = (key >> 3) as u32;
         match key & 7 {
             0 => {
-                read_varint(raw, &mut at)
-                    .ok_or_else(|| Error::Protocol("the login buffer is truncated".to_owned()))?;
+                read_varint(&raw, &mut at)?;
             }
             2 => {
-                let length = read_varint(raw, &mut at)
-                    .ok_or_else(|| Error::Protocol("the login buffer is truncated".to_owned()))?
-                    as usize;
-                let end = at
-                    .checked_add(length)
-                    .filter(|end| *end <= raw.len())
-                    .ok_or_else(|| {
-                        Error::Protocol("the login buffer field runs past its end".to_owned())
-                    })?;
-                let value = raw[at..end].to_vec();
+                let length = read_varint(&raw, &mut at)? as usize;
+                let end = at.checked_add(length).filter(|end| *end <= raw.len())?;
+                let value = &raw[at..end];
                 at = end;
-                match field {
-                    1 => info.ticket = value,
-                    2 => info.device = value,
-                    3 => info.host_app_id = value,
-                    _ => {}
+                if field == 2 {
+                    return String::from_utf8(value.to_vec()).ok();
                 }
             }
-            _ => {
-                return Err(Error::Protocol(
-                    "the login buffer uses an unsupported wire type".to_owned(),
-                ));
-            }
+            _ => return None,
         }
     }
-    Ok(info)
+    None
 }
 
-/// The ManualAuth request the reference client serializes.
+/// The ManualAuth request the working reference serializes.
 ///
-/// field 1 = AppBaseRequest{device}, field 2 = app version, field 3 = ThirdApp{ticket},
-/// field 4 = hard-device class, field 7 = 0, field 8 = 6. The ticket is nested inside
-/// field 3; sending the whole buffer there is rejected as an invalid parameter.
-fn manual_auth_request(app_device: &[u8], ticket: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(app_device.len() + ticket.len() + 24);
-    let mut base = Vec::new();
-    put_field_bytes(&mut base, 1, app_device);
-    put_field_bytes(&mut out, 1, &base);
-    put_field_varint(&mut out, 2, u64::from(APP_VERSION));
-    let mut third_app = Vec::new();
-    put_field_bytes(&mut third_app, 1, ticket);
-    put_field_bytes(&mut out, 3, &third_app);
-    put_field_varint(&mut out, 4, u64::from(HARD_DEV_TYPE));
-    put_field_varint(&mut out, 7, 0);
-    put_field_varint(&mut out, 8, u64::from(AUTH_CLIENT_ID));
-    out
-}
-
-fn put_varint_literal(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn put_field_varint(out: &mut Vec<u8>, field: u32, value: u64) {
-    // Wire type 0 (varint): the low three bits of the key stay zero.
-    put_varint_literal(out, u64::from(field) << 3);
-    put_varint_literal(out, value);
-}
-
-fn put_field_bytes(out: &mut Vec<u8>, field: u32, value: &[u8]) {
-    put_varint_literal(out, (u64::from(field) << 3) | 2);
-    put_varint_literal(out, value.len() as u64);
-    out.extend_from_slice(value);
+/// field 1 = AppBaseRequest{device}, field 2 = 1901, field 3 = the whole
+/// decoded login buffer, field 4 = hard-device class, field 7 = session type 5,
+/// field 8 = session module type 0. Sending the nested ticket instead of the
+/// whole buffer, or the old module type 6, is rejected with ret -10.
+fn manual_auth_request(app_device: &[u8], verify_buffer: &[u8]) -> Vec<u8> {
+    let request = pb::ManualAuthRequest {
+        base_request: Some(pb::IlinkBaseRequest {
+            payload: Some(app_device.to_vec()),
+        }),
+        auth_request_type: Some(AUTH_REQUEST_TYPE),
+        verify_buffer: Some(verify_buffer.to_vec()),
+        hard_dev_type: Some(HARD_DEV_TYPE),
+        ilink_device_info: None,
+        soft_type: None,
+        session_type: Some(SESSION_TYPE),
+        session_module_type: Some(0),
+        field9: None,
+        manual_auth_common: None,
+        sync_check_key: None,
+    };
+    prost::Message::encode_to_vec(&request)
 }
 
 fn read_varint(raw: &[u8], at: &mut usize) -> Option<u64> {
@@ -353,37 +317,32 @@ mod tests {
 
     #[test]
     fn the_auth_request_matches_the_reference_layout() {
-        let request = manual_auth_request(&[7u8; 32], b"ticket");
-        // field 1 = AppBaseRequest{field 1 = device}
-        assert_eq!(request[0], 0x0a, "field 1, length-delimited");
-        // field 2 = 1901: key 0x10, varint(1901) = 0xed 0x0e
-        assert!(
-            request.windows(3).any(|w| w == [0x10, 0xed, 0x0e]),
-            "app version missing"
-        );
-        // field 3 nests the ticket; sending the raw buffer here is rejected upstream.
-        assert!(
-            request
-                .windows(7)
-                .any(|w| w == [0x1a, 0x08, 0x0a, 0x06, b't', b'i', b'c']),
-            "ticket must be nested in field 3"
-        );
-        // field 4 = 4, field 7 = 0, field 8 = 6.
-        assert!(
-            request.ends_with(&[0x20, 0x04, 0x38, 0x00, 0x40, 0x06]),
-            "{request:?}"
-        );
+        let device = [7u8; 30];
+        let verify = b"verify-bytes";
+        let request = manual_auth_request(&device, verify);
+        let decoded = pb::ManualAuthRequest::decode(request.as_slice()).unwrap();
+        assert_eq!(decoded.base_request.unwrap().payload.unwrap(), device);
+        assert_eq!(decoded.auth_request_type, Some(1901));
+        assert_eq!(decoded.verify_buffer.as_deref(), Some(verify.as_slice()));
+        assert_eq!(decoded.hard_dev_type, Some(4));
+        assert_eq!(decoded.session_type, Some(SESSION_TYPE));
+        assert_eq!(decoded.session_module_type, Some(0));
+        // field 2 = 1901: key 0x10, varint(1901) = 0xed 0x0e.
+        assert!(request.windows(3).any(|w| w == [0x10, 0xed, 0x0e]));
+        // field 4 = 4, field 7 = 5, field 8 = 0.
+        assert!(request.ends_with(&[0x20, 0x04, 0x38, 0x05, 0x40, 0x00]));
     }
 
     #[test]
-    fn a_login_buffer_is_split_into_ticket_and_device() {
+    fn the_login_buffers_field_two_names_the_ilink_app_id() {
         let mut raw = Vec::new();
-        put_field_bytes(&mut raw, 1, b"ticket-bytes");
-        put_field_bytes(&mut raw, 2, &[9u8; 16]);
-        put_field_bytes(&mut raw, 3, b"wxhost");
-        let info = parse_login_buffer(&raw).unwrap();
-        assert_eq!(info.ticket, b"ticket-bytes");
-        assert_eq!(info.device, vec![9u8; 16]);
-        assert_eq!(info.host_app_id, b"wxhost");
+        raw.extend_from_slice(&[0x0a, 0x03, b't', b'i', b'k']);
+        let app = b"ilinkapp_0600000acbd321";
+        raw.push(0x12);
+        raw.push(app.len() as u8);
+        raw.extend_from_slice(app);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert_eq!(login_buffer_app_id(&encoded).as_deref(), Some("ilinkapp_0600000acbd321"));
+        assert_eq!(login_buffer_app_id("not base64!"), None);
     }
 }

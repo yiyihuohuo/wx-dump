@@ -1191,6 +1191,12 @@ mod tests {
             client_guid: String::new(),
             identity: Default::default(),
             cookies: Vec::new(),
+            auth_code: Some("auth-code".to_owned()),
+            credentials: Some(crate::session::Credentials {
+                provider: Channel::Pcmgr,
+                open_id: "pcmgr-open".to_owned(),
+                ..crate::session::Credentials::default()
+            }),
             started_at: 10,
             expires_in: 240,
         };
@@ -1201,6 +1207,14 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].session_id, "abc-123");
+        assert_eq!(resumed[0].auth_code.as_deref(), Some("auth-code"));
+        assert_eq!(
+            resumed[0]
+                .credentials
+                .as_ref()
+                .map(|credentials| credentials.open_id.as_str()),
+            Some("pcmgr-open")
+        );
 
         store.forget_pending("abc-123");
         assert!(store.pending().unwrap().is_empty());
@@ -1221,6 +1235,8 @@ mod tests {
             client_guid: String::new(),
             identity,
             cookies: Vec::new(),
+            auth_code: None,
+            credentials: None,
             started_at: 10,
             expires_in: 240,
         };

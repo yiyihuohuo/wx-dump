@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::channel::{self, Channel};
 use crate::cookiejar::{self, Cookie};
 use crate::error::{Error, Result};
+use crate::session::Credentials;
 use crate::store::now;
 
 pub(crate) use crate::http::{agent, agent_no_redirects};
@@ -159,6 +160,14 @@ pub struct LoginSession {
     /// jar travels with a resumable pending session.
     #[serde(default)]
     pub cookies: Vec<Cookie>,
+    /// Authorization code returned by the confirm page, cached after the scan
+    /// is authorized so a retry does not have to long-poll again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_code: Option<String>,
+    /// Channel credentials exchanged from the code, cached so a failed buffer
+    /// or ManualAuth step can be retried without spending the one-time code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Credentials>,
     /// Unix seconds when the QR was issued.
     pub started_at: i64,
     /// Validity window, in seconds.
@@ -269,6 +278,8 @@ pub fn begin_with_device(
         client_guid,
         identity,
         cookies,
+        auth_code: None,
+        credentials: None,
         started_at: now(),
         expires_in: QR_LIFETIME,
     })
@@ -678,6 +689,8 @@ mod tests {
             client_guid: String::new(),
             identity: ClientIdentity::default(),
             cookies: Vec::new(),
+            auth_code: None,
+            credentials: None,
             started_at: now() - 60,
             expires_in: 240,
         };
@@ -748,6 +761,8 @@ mod tests {
             client_guid: String::new(),
             identity: identity.clone(),
             cookies: Vec::new(),
+            auth_code: None,
+            credentials: None,
             started_at: now(),
             expires_in: QR_LIFETIME,
         };

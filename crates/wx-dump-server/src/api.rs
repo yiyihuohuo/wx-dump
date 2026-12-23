@@ -1166,11 +1166,24 @@ mod remote_impl {
                 Err(first)
                     if retry && matches!(first, wx_dump_remote::Error::SessionExpired(_)) =>
                 {
+                    let was_usable = remote
+                        .account()
+                        .ok()
+                        .flatten()
+                        .and_then(|account| account.session)
+                        .is_some_and(|session| session.is_usable());
                     remote.keepalive_current().map_err(|err| {
                         wx_dump_remote::Error::SessionExpired(format!(
                             "transfer failed and keepalive did not restore the session: {err}"
                         ))
                     })?;
+                    if was_usable {
+                        remote.rebuild_ilink_session().map_err(|err| {
+                            wx_dump_remote::Error::SessionExpired(format!(
+                                "transfer failed and rebuilding the iLink session failed: {err}"
+                            ))
+                        })?;
+                    }
                     match execute(&remote) {
                         Ok(raw) => Ok(raw),
                         Err(second)
@@ -3250,6 +3263,8 @@ mod tests {
             client_guid: String::new(),
             identity: Default::default(),
             cookies: Vec::new(),
+            auth_code: None,
+            credentials: None,
             started_at: now(),
             expires_in: 240,
         };
