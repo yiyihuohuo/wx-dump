@@ -374,7 +374,7 @@ fn renew_interval(credentials: &Credentials) -> i64 {
 }
 
 /// Whether the stored fields can address the native service.
-fn valid(credentials: &Credentials) -> bool {
+pub(crate) fn valid(credentials: &Credentials) -> bool {
     let key = login_key(credentials);
     let guid = guid_text(credentials);
     account_id(credentials) > 0

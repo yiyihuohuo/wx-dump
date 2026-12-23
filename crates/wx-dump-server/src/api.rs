@@ -1154,6 +1154,11 @@ mod remote_impl {
                         "selected account has no session".to_owned(),
                     )
                 })?;
+                if !session.is_usable() {
+                    return Err(wx_dump_remote::Error::SessionExpired(
+                        "the stored session has no usable iLink keys; sign in again".to_owned(),
+                    ));
+                }
                 wx_dump_remote::Wxa::new(session).transfer_raw(&appid, &cgi_path, &request)
             };
             match execute(&remote) {
@@ -1161,12 +1166,22 @@ mod remote_impl {
                 Err(first)
                     if retry && matches!(first, wx_dump_remote::Error::SessionExpired(_)) =>
                 {
-                    remote.keepalive_current()?;
-                    execute(&remote).map_err(|second| {
-                        wx_dump_remote::Error::Protocol(format!(
-                            "transfer failed after keepalive: {first}; {second}"
+                    remote.keepalive_current().map_err(|err| {
+                        wx_dump_remote::Error::SessionExpired(format!(
+                            "transfer failed and keepalive did not restore the session: {err}"
                         ))
-                    })
+                    })?;
+                    match execute(&remote) {
+                        Ok(raw) => Ok(raw),
+                        Err(second)
+                            if matches!(second, wx_dump_remote::Error::SessionExpired(_)) =>
+                        {
+                            Err(second)
+                        }
+                        Err(second) => Err(wx_dump_remote::Error::Protocol(format!(
+                            "transfer failed after keepalive: {first}; {second}"
+                        ))),
+                    }
                 }
                 Err(err) => Err(err),
             }

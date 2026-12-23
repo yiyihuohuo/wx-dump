@@ -202,7 +202,12 @@ pub struct AccountHealth {
     pub state: String,
     pub healthy: bool,
     pub requires_login: bool,
+    /// Full iLink session keys are present (required by runtime transfer/search).
     pub session_usable: bool,
+    /// Launch credentials and ticket are present (sufficient to start the host).
+    pub launch_usable: bool,
+    /// Runtime transfer can run with the stored session (same as `session_usable`).
+    pub transfer_usable: bool,
     pub expires_at: i64,
     pub expires_in: i64,
     pub last_refresh_at: i64,
@@ -237,8 +242,21 @@ pub fn account_health(account: &Account, now: i64) -> AccountHealth {
     };
     let session_usable = session.is_some_and(Session::is_usable);
     let expired = expires_at > 0 && expires_at <= now;
-    let requires_login = account.state == AccountState::Stale || !session_usable;
-    let healthy = account.state == AccountState::Online && session_usable && !expired;
+    // Launching only needs channel credentials and a one-time ticket; search
+    // (runtime transfer) additionally needs the full iLink session keys.
+    let has_ticket = session.is_some_and(|value| {
+        !value.launch_buffer.trim().is_empty() || !value.login_buffer.trim().is_empty()
+    });
+    let has_credentials = session.is_some_and(|value| value.credentials.is_some());
+    let channel_ready = match account.provider {
+        Channel::Pcmgr => credentials.is_some_and(channel::pcmgr::valid),
+        _ => has_credentials,
+    };
+    let launch_usable = session.is_some() && has_ticket && channel_ready;
+    let transfer_usable = session_usable;
+    let usable = launch_usable || transfer_usable;
+    let requires_login = account.state == AccountState::Stale || !usable;
+    let healthy = account.state == AccountState::Online && usable && !expired;
     let last_error = if account.last_error.is_empty() && account.last_error_code.is_empty() {
         None
     } else {
@@ -261,6 +279,8 @@ pub fn account_health(account: &Account, now: i64) -> AccountHealth {
         healthy,
         requires_login,
         session_usable,
+        launch_usable,
+        transfer_usable,
         expires_at,
         expires_in,
         last_refresh_at: account.last_refresh_at,
@@ -571,8 +591,7 @@ impl Remote {
         // A login buffer is one-shot. ManualAuth redeems the first ticket to
         // establish the dump session; WMPF needs a second, untouched ticket.
         let auth_buffer = channel::login_buffer(session.product, &credentials, "default")?;
-        let outcome = ilink::auth::manual_auth(&auth_buffer, "default")?;
-        let launch_buffer = channel::login_buffer(session.product, &credentials, "default")?;
+        let manual = ilink::auth::manual_auth(&auth_buffer, "default");
         let (identity, openid) = channel::identity(session.product, &credentials);
         let now = store::now();
         let next_check_at = next_check_after(
@@ -581,11 +600,35 @@ impl Remote {
             now,
             DEFAULT_KEEPALIVE_AHEAD_SECS,
         );
-        let mut ilink_session = outcome.session;
-        ilink_session.provider = session.product;
-        ilink_session.credentials = Some(credentials);
-        ilink_session.login_buffer = auth_buffer;
-        ilink_session.launch_buffer = launch_buffer;
+        let ilink_session = match manual {
+            Ok(outcome) => {
+                let launch_buffer =
+                    match channel::login_buffer(session.product, &credentials, "default") {
+                        Ok(buffer) => buffer,
+                        Err(_) if session.product == Channel::Pcmgr => String::new(),
+                        Err(err) => return Err(err),
+                    };
+                let mut value = outcome.session;
+                value.provider = session.product;
+                value.credentials = Some(credentials);
+                value.login_buffer = auth_buffer;
+                value.launch_buffer = launch_buffer;
+                value
+            }
+            // PC Manager can still launch WMPF from its freshly fetched buffer
+            // when the iLink ManualAuth exchange is refused. Keep the account
+            // selected and launchable; runtime transfer reports the missing
+            // iLink session until a later login establishes one.
+            Err(_) if session.product == Channel::Pcmgr => {
+                let mut value = Session::default();
+                value.provider = session.product;
+                value.credentials = Some(credentials);
+                value.login_buffer = auth_buffer.clone();
+                value.launch_buffer = auth_buffer;
+                value
+            }
+            Err(err) => return Err(err),
+        };
         let account = Account {
             provider: session.product,
             identity,
@@ -1587,6 +1630,21 @@ mod tests {
             "expired credentials must not report healthy"
         );
         assert_eq!(health.expires_in, 0);
+    }
+
+    #[test]
+    fn pcmgr_launch_health_does_not_require_ilink_session_keys() {
+        let now = store::now();
+        let mut account = due_account(Channel::Pcmgr);
+        if let Some(session) = account.session.as_mut() {
+            session.login_buffer = "fresh-ticket".to_owned();
+        }
+        let health = account_health(&account, now);
+        assert!(!health.session_usable, "no iLink keys in this ticket-only account");
+        assert!(!health.transfer_usable);
+        assert!(health.launch_usable, "PC Manager launch only needs credentials and a ticket");
+        assert!(health.healthy);
+        assert!(!health.requires_login);
     }
 
     #[test]
