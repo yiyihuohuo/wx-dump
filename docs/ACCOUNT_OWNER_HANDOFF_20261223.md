@@ -23,8 +23,26 @@
 - `accounts.json` 是旧列表。仅有旧布局时按更新时间选取；两种布局共存时已有镜像和已保存记录优先。公开快照和 `Store::account()` 只读账号数据。打开存储仍会创建基础目录和锁文件。`wx-dump-server` 绑定端口成功后，在启动后台任务前显式调用 `migrate_legacy_accounts()`；保存、更新、选择、删除单条、标记失效也会先迁移旧列表。服务启动迁移失败会记录警告，不阻断本地导出；不能以健康检查通过代替检查账号状态。需要迁移时先补缺失行再归档旧列表；已有 `.legacy` 备份不会被新归档覆盖。迁移遇到规范文件名与身份冲突会拒绝覆盖。列表读到坏记录报错，单条查询在镜像存在时只读镜像，不校验其他副本。
 - Rust 写 schema 2，拒绝高于 2 的镜像。两个 Go 只读适配器兼容旧裸记录及显式 v1–v3，拒绝错误类型及超范围版本。Windows 现有测试里存在 v3。**Go 能读 v3 不代表 Rust 能接管它**；未做有损降级、未验证全部历史字段迁移。
 - `GET /api/ilink/status` 的 `account`、`accounts`、`selectionRevision` 来自同一份快照。`account.json` 每次被替换都会产生新的 32 位十六进制 `selection_revision`，包括 A→B→A 和当前账号更新。两端缓存只接受在线、无冲突、身份非空的当前 `pcmgr` 账号及有效版本。命中和保存前复核；旧服务、无账号、版本无效或服务不可用时跳过缓存。缓存版本不是实际请求账号的证明。
-- 服务已有列表、选择、单条删除、扫码与状态查询接口。`wx-dump-server/src/lib.rs` 启动已有后台任务；`wx-dump-remote/src/lib.rs` 两处后台写入走 `update_existing`。Linux 的 `login/sidecar.go`、`cmd/wmpf-login` 有手动调用；Windows `dumpclient` 有方法，未在工作台核心调用处找到同等手动入口。未恢复已移除的自动保活 UI。没有照搬 YYB 第三方客户端的登录回调、会话获取或自动续期协议，也没有验证线上成功率。
+- 服务已有列表、选择、单条删除、扫码与状态查询接口。`wx-dump-server/src/lib.rs` 启动已有后台任务；`wx-dump-remote/src/lib.rs` 两处后台写入走 `update_existing`。Linux 的 `login/sidecar.go`、`cmd/wmpf-login` 有手动调用；Windows 的“检查当前账号”按钮（`native/cmd/workbench-gui/frontend/dist/index.html:1358`）调用 `Backend.RefreshAccount()`（`native/cmd/workbench-gui/main.go:522`），该方法调用 `Dump.KeepAlive()` 和 `Dump.Status()`。未恢复已移除的自动保活 UI。没有照搬 YYB 第三方客户端的登录回调、会话获取或自动续期协议，也没有验证线上成功率。
 - `WMPF_NO_LOGIN=1` 在 Linux 的 MCP / session 启动时关闭宿主自动使用账号；与显式自动登录、账号断言、宿主登录参数冲突时报错。这个开关不会退出工作台账号或关闭管理、搜索、导出。不能将它当成全局断网开关。
+
+## 2026-12-23 复核：源码、打包与运行版本
+
+**两端具备嵌入平台对应二进制的路径，核对过的现有成品仍内嵌旧版。** 本次仅核对代码、构建依赖、已有二进制与运行文件，没有重打包、替换服务或发起账号请求。
+
+- 源码：Rust `wx-dump-cli` 提供 `wx-dump` 可执行文件。现有扫码登录成功走 `wx-dump-remote/src/lib.rs:451` 的 `save_account`，后台保活结果写入走同文件的 `update_existing`。这是对接新存储，未将登录和保活协议替换为参考项目的实现。
+- Linux：`session/embed-helpers.sh:25` 收集已有的 Linux 二进制，`session/build-linux.sh:9` 打包 `wmpf-mcp` 和 `wmpf-login`；仅运行后者不会重新编译 Rust。`go list` 检出的依赖仍含 `account`、`login`、`dumpclient`。`session/runtime/runtime.go:154` 和 `session/catalog/account_provider.go:23` 仍调用本地账号读取。
+- Windows：`native/build-release.ps1:42` 支持指定已构建的 Windows 二进制，也会搜索多个新旧路径，再以 `wxapkg-dump.exe` 的兼容文件名嵌入。`go list -tags production` 检出 `internal/account` 和 `internal/dumpclient`，没有 `native/services/login`。`internal/account/dumpsource.go:77` 仍读镜像，GUI 还写 `selected_account` 配置。文件名本身不能判断是否新版。
+- 导出：`wx-dump-server/src/inventory.rs` 的本地单个及批量导出、`wx-dump-server/src/api.rs:826` 的远程下载路由均保留。Linux `session/export/manager.go:225`、Windows `native/internal/export/manager.go:207` 都仍调用下载客户端。4 项离线导出相关用例不等同于远程下载测试。
+
+下表是复核时的快照。使用完整文件字节匹配确认内嵌关系，另核对 SHA-256。两份内嵌文件都早于 `d19e966`，均未发现 `selectionRevision`、`selection_revision`、`.accounts.lock` 新标记。
+
+| 平台 | 旧组件 SHA-256 | 核对结果 |
+| --- | --- | --- |
+| Linux | `8ffe1e951f79f38cb25955e4c399c0f1277165521c5c548f640577f3d9712176` | `session/bundle/bin/wx-dump` 完整嵌在 `wmpf-lab/build/{wmpf-mcp,wmpf-login}`。容器 `wmpf-ui-test` 运行中的 `wmpf-mcp` 与该成品 SHA-256 相同。检查时未发现名为 `wx-dump` 或 `wxapkg-dump` 的独立进程，不能据此判断外部服务版本。 |
+| Windows | `4145131416a2246a0bc4e54a62617c2626c5e97218c0cd0b7a4fa45875f42c54` | `native/internal/bundle/bin/wxapkg-dump.exe` 完整嵌在目标仓库 `dist/trim/wmpf-gui.exe`、`_中文路径验证/WMPF工作台/trim/wmpf-gui.exe` 和 `out/wmpf-gui-win-20261223-p1.exe`；中文路径下当时运行的服务映像路径对应文件哈希也相同。另一工作树的 GUI 不在本次核对范围。 |
+
+两端当前构建脚本都依赖预先准备的二进制，未校验其源码提交。`wx-dump/target/release/wx-dump.exe` 也早于本轮重构。新版跨平台发布仍缺同一源码提交对应的两个平台成品、内嵌版本核验以及运行验收。
 
 ## 本地 Git / 回溯
 
@@ -109,7 +127,7 @@ go test -mod=readonly ./internal/core -run 'Test(QueryAccount|LoginStatus|Search
 ## 未完成和未验证
 
 1. 未部署到 Linux 工作台容器或 Windows 安装目录，未做真实账号端到端验证。原有服务导出接口和实现保留，离线用例没有覆盖线上下载。
-2. 保留了 `wx-dump` 现有登录与后台保活任务。测试覆盖未到期跳过、旧快照失效、并发更新、选择不漂移及删除后不复活。没有复刻参考客户端的回调凭据提取、会话获取和自动续期协议；没有验证实际续期成功。Windows 工作台未找到与 Linux 相同的手动入口。
+2. 保留了 `wx-dump` 现有登录与后台保活任务。测试覆盖未到期跳过、旧快照失效、并发更新、选择不漂移及删除后不复活。没有复刻参考客户端的回调凭据提取、会话获取和自动续期协议；没有验证实际续期成功。两端已有手动调用入口；入口存在不能证明实际续期成功。
 3. `PC Manager buffer request was refused (code 2)` 的根因仍未确认。账号状态、启动和搜索是不同操作；离线缓存隔离测试不能解释远端拒绝，也不能证明实际请求的账号。此前的网络代理问题应单独记录。
 4. 尚有直接读取 `account.json` 的 Go 适配器和链接同一 Rust 库的搜索进程。旧镜像可能没有选择版本，此时缓存跳过；不应为了缓存命中而自动改写旧镜像。schema 3 仍需明确字段及无损兼容契约。不要手改版本号或删除原始数据。
 5. 仍缺跨文件断电恢复测试和统一的双平台端到端验收。优先使用合成数据检查在每一步替换失败后重启，确保不会把已删除账号带回或使选择漂移。后续集成必须单独审阅 Windows 和搜索仓库已有的未提交变更。
