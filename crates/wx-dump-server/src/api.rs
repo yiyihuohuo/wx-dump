@@ -841,6 +841,7 @@ fn remote_routes() -> Router<AppState> {
         .route("/ilink/account", delete(ilink_account_delete))
         .route("/ilink/account/select", post(ilink_account_select))
         .route("/ilink/account/keepalive", post(ilink_account_keepalive))
+        .route("/ilink/transfer", post(ilink_transfer))
         .route("/ilink/account/{openid}", delete(ilink_account_delete_one))
         .route("/ilink/login/qr", post(ilink_login_qr))
         .route("/ilink/login/check", post(ilink_login_check))
@@ -859,6 +860,7 @@ fn remote_routes() -> Router<AppState> {
 #[cfg(feature = "remote")]
 mod remote_impl {
     use super::*;
+    use base64::Engine as _;
     use wx_dump_remote::{DownloadOptions, DownloadReport, Remote};
 
     /// Every handler opens the store; it is a directory handle plus a one-time legacy import.
@@ -866,6 +868,47 @@ mod remote_impl {
         Remote::open()
     }
 
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct TransferBody {
+        appid: String,
+        cgi_path: String,
+        request: String,
+        retry_on_expiry: Option<bool>,
+    }
+
+    pub(super) async fn transfer(Json(body): Json<TransferBody>) -> Response {
+        if body.appid.trim().is_empty() || body.cgi_path.trim().is_empty() {
+            return failure("ilink transfer", "invalid_argument", "appid and cgiPath are required", None, StatusCode::BAD_REQUEST);
+        }
+        let request = match base64::engine::general_purpose::STANDARD.decode(body.request.trim()) {
+            Ok(value) => value,
+            Err(err) => return failure("ilink transfer", "invalid_argument", &format!("request is not valid base64: {err}"), None, StatusCode::BAD_REQUEST),
+        };
+        let appid = body.appid;
+        let cgi_path = body.cgi_path;
+        let retry = body.retry_on_expiry.unwrap_or(true);
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            let execute = |remote: &Remote| {
+                let account = remote.resolve_account()?;
+                let session = account.session.as_ref().ok_or_else(|| wx_dump_remote::Error::SessionExpired("selected account has no session".to_owned()))?;
+                wx_dump_remote::Wxa::new(session).transfer_raw(&appid, &cgi_path, &request)
+            };
+            match execute(&remote) {
+                Ok(raw) => Ok(raw),
+                Err(first) if retry && matches!(first, wx_dump_remote::Error::SessionExpired(_)) => {
+                    remote.keepalive_current()?;
+                    execute(&remote).map_err(|second| wx_dump_remote::Error::Protocol(format!("transfer failed after keepalive: {first}; {second}")))
+                }
+                Err(err) => Err(err),
+            }
+        }).await {
+            Ok(Ok(raw)) => success("ilink transfer", json!({ "response": base64::engine::general_purpose::STANDARD.encode(raw) })),
+            Ok(Err(err)) => remote_failure("ilink transfer", &err),
+            Err(err) => internal_error("ilink transfer", &err.to_string()),
+        }
+    }
     /// The one remembered account, in the shape every caller reads.
     /// The one remembered account, in the shape every caller reads. `null` when none.
     fn account_json(account: &wx_dump_remote::Account, current: bool) -> Value {
@@ -1789,7 +1832,7 @@ use remote_impl::{
     accounts as ilink_accounts, channels as ilink_channels, download as ilink_download,
     icon as ilink_icon, info as ilink_info, launch_context as ilink_launch_context,
     login_check as ilink_login_check, login_qr as ilink_login_qr, qr_svg as ilink_qr_svg,
-    recent as ilink_recent, status as ilink_status,
+    recent as ilink_recent, status as ilink_status, transfer as ilink_transfer,
 };
 
 #[cfg(test)]
