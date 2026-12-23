@@ -3171,6 +3171,55 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "remote")]
+    async fn launch_lease_round_trip_returns_wire_account_and_is_one_time() {
+        let _guard = REMOTE_HOME_LOCK.lock().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WXAPKG_REMOTE_HOME", remote_dir.path());
+        let remote = wx_dump_remote::Remote::open().unwrap();
+        remote
+            .store()
+            .save_account(stored_account("owL", "Lease", "lease-token", now()))
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let router_app = app(dir.path());
+        let (status, value, _) =
+            call(router_app.clone(), get("/api/ilink/account/launch-lease")).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let token = value["data"]["lease"].as_str().unwrap().to_owned();
+        assert_eq!(value["data"]["identity"], json!("appstore:owL"));
+
+        let (status, value, _) = call(
+            router_app.clone(),
+            post_json(
+                "/api/ilink/account/launch-lease/redeem",
+                json!({ "token": token }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["account"]["nick_name"], json!("Lease"));
+        assert_eq!(value["data"]["account"]["identity"], json!("appstore:owL"));
+        assert_eq!(
+            value["data"]["account"]["session"]["credentials"]["access_token"],
+            json!("lease-token")
+        );
+
+        let (status, value, _) = call(
+            router_app.clone(),
+            post_json(
+                "/api/ilink/account/launch-lease/redeem",
+                json!({ "token": token }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{value}");
+        assert_eq!(value["error"]["code"], json!("invalid_lease"));
+        std::env::remove_var("WXAPKG_REMOTE_HOME");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
     async fn login_tasks_can_be_inspected_and_cancelled() {
         let _guard = REMOTE_HOME_LOCK.lock().unwrap();
         let remote_dir = tempfile::tempdir().unwrap();
