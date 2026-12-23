@@ -132,6 +132,10 @@ pub struct LoginSession {
     /// Account being re-authenticated, when the caller named one.
     #[serde(default)]
     pub login_id: Option<String>,
+    /// Existing account identity this scan rebinds in place, when the caller
+    /// asked to update an account instead of creating another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_account: Option<String>,
     /// URL of the rendered QR bitmap.
     pub qr_url: String,
     /// OAuth state parameter, echoed back by the confirm page.
@@ -258,6 +262,7 @@ pub fn begin_with_device(
     Ok(LoginSession {
         session_id: uuid.clone(),
         login_id: login_id.map(str::to_owned),
+        bind_account: None,
         qr_url: format!("{QR_IMAGE_BASE}{uuid}"),
         state,
         product: channel,
@@ -666,6 +671,7 @@ mod tests {
         let session = LoginSession {
             session_id: "x".to_owned(),
             login_id: None,
+            bind_account: None,
             qr_url: String::new(),
             state: String::new(),
             product: Channel::Appstore,
@@ -735,6 +741,7 @@ mod tests {
         let appstore = LoginSession {
             session_id: "x".to_owned(),
             login_id: None,
+            bind_account: None,
             qr_url: String::new(),
             state: identity.guid.clone(),
             product: Channel::Appstore,

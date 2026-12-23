@@ -463,6 +463,150 @@ impl Store {
         Ok(true)
     }
 
+    /// Resolves one account by provider filter and identity, refusing ambiguity.
+    fn resolve_unique(
+        rows: &[Account],
+        provider: Option<Channel>,
+        identity: &str,
+    ) -> Result<Option<Account>> {
+        let mut matches = rows
+            .iter()
+            .filter(|account| account_matches(account, provider, identity));
+        let found = matches.next().cloned();
+        if found.is_some() && matches.next().is_some() {
+            return Err(Error::InvalidArgument(
+                "ambiguous account; specify provider and identity".into(),
+            ));
+        }
+        Ok(found)
+    }
+
+    /// Replaces one existing account's authorization in place. A scan that
+    /// names an account to update must not leave a second record behind, and an
+    /// identity that already belongs to another account is refused.
+    pub fn rebind_account_in(
+        &self,
+        provider: Option<Channel>,
+        target_identity: &str,
+        replacement: Account,
+    ) -> Result<Account> {
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
+        let (current, rows, _) = self.snapshot_locked()?;
+        let target = Self::resolve_unique(&rows, provider, target_identity)?
+            .ok_or_else(|| Error::InvalidArgument("rebind target account was not found".into()))?;
+        if replacement.effective_identity().trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "replacement identity is required".into(),
+            ));
+        }
+        if rows.iter().any(|row| {
+            !row.same_person(&target)
+                && row.provider == replacement.provider
+                && row.effective_identity() == replacement.effective_identity()
+        }) {
+            return Err(Error::Protocol(
+                "scan identity already belongs to another account".into(),
+            ));
+        }
+        let new_path = self.account_file_path(&Self::account_key(&replacement));
+        // Write the replacement first: a crash before removing the old record
+        // leaves two readable records, never zero.
+        self.write_record(&replacement)?;
+        let records = self.account_records()?;
+        for (path, row) in records {
+            if row.same_person(&target) && path != new_path {
+                std::fs::remove_file(&path)
+                    .map_err(|e| Error::io("removing rebound account record", e))?;
+            }
+        }
+        if current.as_ref().is_some_and(|row| row.same_person(&target)) {
+            self.write_mirror(replacement.clone())?;
+        }
+        Ok(replacement)
+    }
+
+    /// Repairs a duplicate account on the same channel: the source's usable
+    /// authorization moves into the target, which keeps its identity, and the
+    /// source record is removed. The source is never silently stripped when it
+    /// has no usable authorization.
+    pub fn merge_account_in(
+        &self,
+        source_provider: Option<Channel>,
+        source_identity: &str,
+        target_provider: Option<Channel>,
+        target_identity: &str,
+    ) -> Result<Account> {
+        let _lock = self.lock_accounts()?;
+        self.adopt_legacy_layout()?;
+        let (current, rows, _) = self.snapshot_locked()?;
+        let source = Self::resolve_unique(&rows, source_provider, source_identity)?
+            .ok_or_else(|| Error::InvalidArgument("source account was not found".into()))?;
+        let target = Self::resolve_unique(&rows, target_provider, target_identity)?
+            .ok_or_else(|| Error::InvalidArgument("target account was not found".into()))?;
+        if source.same_person(&target) {
+            return Err(Error::InvalidArgument(
+                "source and target must differ".into(),
+            ));
+        }
+        if source.provider != target.provider {
+            return Err(Error::InvalidArgument(
+                "accounts belong to different channels".into(),
+            ));
+        }
+        let source_usable = source.state != crate::account::AccountState::Stale
+            && source
+                .session
+                .as_ref()
+                .is_some_and(crate::session::Session::is_usable);
+        if !source_usable {
+            return Err(Error::InvalidArgument(
+                "source authorization is not usable".into(),
+            ));
+        }
+        let target_usable = target.state != crate::account::AccountState::Stale
+            && target
+                .session
+                .as_ref()
+                .is_some_and(crate::session::Session::is_usable);
+        let mut merged = target.clone();
+        if !target_usable || source.updated_at >= target.updated_at {
+            merged.session = source.session.clone();
+            merged.openid = source.openid.clone();
+            if !source.nick_name.is_empty() {
+                merged.nick_name = source.nick_name.clone();
+            }
+            if !source.avatar.is_empty() {
+                merged.avatar = source.avatar.clone();
+            }
+            merged.state = crate::account::AccountState::Online;
+            merged.last_refresh_at = source.last_refresh_at;
+            merged.last_checked_at = source.last_checked_at;
+            merged.next_check_at = source.next_check_at;
+            merged.last_error_code.clear();
+            merged.last_error.clear();
+            merged.last_error_at = 0;
+        }
+        merged.updated_at = now().max(merged.updated_at);
+        let source_paths: Vec<PathBuf> = self
+            .account_records()?
+            .into_iter()
+            .filter(|(_, row)| row.same_person(&source))
+            .map(|(path, _)| path)
+            .collect();
+        self.write_record(&merged)?;
+        for path in source_paths {
+            std::fs::remove_file(&path)
+                .map_err(|e| Error::io("removing merged account record", e))?;
+        }
+        let selected_target = current.as_ref().is_some_and(|row| row.same_person(&target));
+        let selected_source = current.as_ref().is_some_and(|row| row.same_person(&source));
+        if selected_target || selected_source {
+            self.write_mirror(merged.clone())?;
+        }
+        Ok(merged)
+    }
+
     /// Deletes the account and every cache tied to it. Missing files are fine: the goal
     /// is "gone".
     pub fn clear(&self) -> Result<()> {
@@ -1040,6 +1184,7 @@ mod tests {
         let session = LoginSession {
             session_id: "abc-123".to_owned(),
             login_id: None,
+            bind_account: None,
             qr_url: "https://example/qr".to_owned(),
             state: "state".to_owned(),
             product: Default::default(),
@@ -1069,6 +1214,7 @@ mod tests {
         let session = LoginSession {
             session_id: "sid".to_owned(),
             login_id: None,
+            bind_account: None,
             qr_url: "https://example/qr".to_owned(),
             state: identity.guid.clone(),
             product: Default::default(),
@@ -1253,5 +1399,165 @@ mod tests {
         assert_eq!(pending[0].product, Channel::Appstore);
         assert!(pending[0].client_guid.is_empty());
         assert_eq!(pending[0].state, "abc");
+    }
+
+    fn session_with_token(provider: Channel, token: &str) -> crate::session::Session {
+        crate::session::Session {
+            uin: 42,
+            provider,
+            app_session_key: "aa".to_owned(),
+            device_id: "bb".to_owned(),
+            credentials: Some(crate::session::Credentials {
+                provider,
+                access_token: token.to_owned(),
+                refresh_token: "rt".to_owned(),
+                expires_at: now() + 86_400,
+                ..crate::session::Credentials::default()
+            }),
+            ..crate::session::Session::default()
+        }
+    }
+
+    fn account_with_session(identity: &str, nick: &str, updated: i64, token: &str) -> Account {
+        let mut account = identified(nick, identity, updated);
+        account.provider = Channel::Appstore;
+        account.identity = format!("appstore:{identity}");
+        account.openid = Some(identity.to_owned());
+        account.session = Some(session_with_token(Channel::Appstore, token));
+        account
+    }
+
+    #[test]
+    fn rebind_replaces_an_account_in_place_and_refuses_identity_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let target = account_with_session("owT", "Target", 100, "old");
+        let other = account_with_session("owO", "Other", 110, "other");
+        store.save_account(target.clone()).unwrap();
+        store.save_account(other.clone()).unwrap();
+        assert!(store.select_account("appstore:owT").unwrap());
+
+        let mut replacement = target.clone();
+        replacement.nick_name = "Rebound".to_owned();
+        replacement.session = Some(session_with_token(Channel::Appstore, "new"));
+        replacement.updated_at = 200;
+        let rebound = store
+            .rebind_account_in(Some(Channel::Appstore), "appstore:owT", replacement.clone())
+            .unwrap();
+        assert_eq!(rebound.nick_name, "Rebound");
+        let accounts = store.accounts().unwrap();
+        assert_eq!(accounts.len(), 2, "rebind must not add a third account");
+        let stored = accounts
+            .iter()
+            .find(|a| a.effective_identity() == "appstore:owT")
+            .unwrap();
+        assert_eq!(
+            stored
+                .session
+                .as_ref()
+                .unwrap()
+                .credentials
+                .as_ref()
+                .unwrap()
+                .access_token,
+            "new"
+        );
+        assert_eq!(
+            store.account().unwrap().unwrap().nick_name,
+            "Rebound",
+            "the mirror keeps the rebound account selected"
+        );
+
+        // A replacement identity that belongs to another record must be refused.
+        let mut conflicting = target.clone();
+        conflicting.identity = "appstore:owO".to_owned();
+        conflicting.openid = Some("owO".to_owned());
+        let error = store
+            .rebind_account_in(Some(Channel::Appstore), "appstore:owT", conflicting)
+            .unwrap_err();
+        assert!(error.to_string().contains("already belongs"), "{error}");
+
+        // Changing the identity updates the mirror and removes the old record.
+        let mut moved = rebound.clone();
+        moved.identity = "appstore:owN".to_owned();
+        moved.openid = Some("owN".to_owned());
+        store
+            .rebind_account_in(Some(Channel::Appstore), "appstore:owT", moved)
+            .unwrap();
+        let identities: Vec<String> = store
+            .accounts()
+            .unwrap()
+            .iter()
+            .map(|a| a.effective_identity().to_owned())
+            .collect();
+        assert!(
+            identities.contains(&"appstore:owN".to_owned()),
+            "{identities:?}"
+        );
+        assert!(
+            !identities.contains(&"appstore:owT".to_owned()),
+            "{identities:?}"
+        );
+        assert_eq!(
+            store.account().unwrap().unwrap().effective_identity(),
+            "appstore:owN"
+        );
+    }
+
+    #[test]
+    fn merge_moves_a_usable_authorization_and_removes_the_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("remote")).unwrap();
+        let mut target = account_with_session("owT", "Target", 100, "old");
+        target.session = None;
+        let source = account_with_session("owS", "Source", 200, "fresh");
+        store.save_account(target).unwrap();
+        store.save_account(source).unwrap();
+        assert!(store.select_account("appstore:owS").unwrap());
+
+        let merged = store
+            .merge_account_in(
+                Some(Channel::Appstore),
+                "appstore:owS",
+                Some(Channel::Appstore),
+                "appstore:owT",
+            )
+            .unwrap();
+        assert_eq!(merged.effective_identity(), "appstore:owT");
+        assert_eq!(merged.nick_name, "Source");
+        assert_eq!(
+            merged
+                .session
+                .as_ref()
+                .unwrap()
+                .credentials
+                .as_ref()
+                .unwrap()
+                .access_token,
+            "fresh"
+        );
+        let accounts = store.accounts().unwrap();
+        assert_eq!(accounts.len(), 1, "the duplicate source record is gone");
+        assert_eq!(accounts[0].effective_identity(), "appstore:owT");
+        assert_eq!(
+            store.account().unwrap().unwrap().effective_identity(),
+            "appstore:owT",
+            "the target takes over the selection"
+        );
+
+        // A stale source authorization is refused rather than silently stripped.
+        let mut stale = account_with_session("owX", "Stale", 300, "dead");
+        stale.state = AccountState::Stale;
+        store.save_account(stale).unwrap();
+        let error = store
+            .merge_account_in(
+                Some(Channel::Appstore),
+                "appstore:owX",
+                Some(Channel::Appstore),
+                "appstore:owT",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not usable"), "{error}");
+        assert_eq!(store.accounts().unwrap().len(), 2);
     }
 }

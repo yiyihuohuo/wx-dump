@@ -29,6 +29,13 @@ pub struct Event {
     pub level: String,
     /// Message body.
     pub message: String,
+    /// Stable event kind (`login.confirmed`, `account.keepalive.failed`, ...),
+    /// present for structured account and login lifecycle events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Account identity the event belongs to, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Broadcasts events to every connected client.
@@ -80,6 +87,17 @@ impl EventBus {
 
     /// Publishes a line. Returns `false` when nobody is listening.
     pub fn publish(&self, level: &str, message: impl Into<String>) -> bool {
+        self.publish_typed(None, level, message, None)
+    }
+
+    /// Publishes a structured event for the account or login lifecycle.
+    pub fn publish_typed(
+        &self,
+        kind: Option<&str>,
+        level: &str,
+        message: impl Into<String>,
+        account: Option<&str>,
+    ) -> bool {
         let event = Event {
             ts: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -87,6 +105,8 @@ impl EventBus {
                 .unwrap_or(0),
             level: level.to_owned(),
             message: message.into(),
+            kind: kind.map(str::to_owned),
+            account: account.map(str::to_owned),
         };
         tracing::debug!(target: "wx-dump::events", level = %event.level, "{}", event.message);
         self.sender.send(event).is_ok()

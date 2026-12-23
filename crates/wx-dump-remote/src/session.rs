@@ -138,6 +138,10 @@ pub struct Session {
     /// `login_buffer` until the account is renewed.
     #[serde(default)]
     pub launch_buffer: String,
+    /// Session snapshot from before the latest credential rotation. Kept so an
+    /// interrupted or rejected renewal can be recovered without a new scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<Session>>,
 }
 
 impl Default for Session {
@@ -160,6 +164,7 @@ impl Default for Session {
             credentials: None,
             login_buffer: String::new(),
             launch_buffer: String::new(),
+            previous: None,
         }
     }
 }

@@ -190,6 +190,103 @@ pub fn clean_nick(raw: &str) -> String {
     t.to_owned()
 }
 
+/// Public health snapshot of one remembered account. Credential material is
+/// never included; callers decide behaviour from these fields alone.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHealth {
+    pub identity: String,
+    pub provider: String,
+    pub provider_name: String,
+    pub nick_name: String,
+    pub state: String,
+    pub healthy: bool,
+    pub requires_login: bool,
+    pub session_usable: bool,
+    pub expires_at: i64,
+    pub expires_in: i64,
+    pub last_refresh_at: i64,
+    pub last_checked_at: i64,
+    pub next_check_at: i64,
+    pub last_error: Option<AccountErrorView>,
+    pub checkpoint_available: bool,
+}
+
+/// Most recent keepalive failure of an account.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountErrorView {
+    pub code: String,
+    pub message: String,
+    pub at: i64,
+}
+
+/// Builds the public health snapshot of one stored account.
+pub fn account_health(account: &Account, now: i64) -> AccountHealth {
+    let session = account.session.as_ref();
+    let credentials = session.and_then(|value| value.credentials.as_ref());
+    let expires_at = credentials
+        .map(|value| channel::deadline(value.provider, value))
+        .unwrap_or(0);
+    // A channel that publishes no upstream lifetime (QQ Browser without one)
+    // must not be reported as permanently expired.
+    let expires_in = if expires_at <= 0 {
+        0
+    } else {
+        (expires_at - now).max(0)
+    };
+    let session_usable = session.is_some_and(Session::is_usable);
+    let expired = expires_at > 0 && expires_at <= now;
+    let requires_login = account.state == AccountState::Stale || !session_usable;
+    let healthy = account.state == AccountState::Online && session_usable && !expired;
+    let last_error = if account.last_error.is_empty() && account.last_error_code.is_empty() {
+        None
+    } else {
+        Some(AccountErrorView {
+            code: if account.last_error_code.is_empty() {
+                "unknown".to_owned()
+            } else {
+                account.last_error_code.clone()
+            },
+            message: account.last_error.clone(),
+            at: account.last_error_at,
+        })
+    };
+    AccountHealth {
+        identity: account.effective_identity().to_owned(),
+        provider: account.provider.id().to_owned(),
+        provider_name: account.provider.name().to_owned(),
+        nick_name: account.nick_name.clone(),
+        state: account.state.label(true),
+        healthy,
+        requires_login,
+        session_usable,
+        expires_at,
+        expires_in,
+        last_refresh_at: account.last_refresh_at,
+        last_checked_at: account.last_checked_at,
+        next_check_at: account.next_check_at,
+        last_error,
+        checkpoint_available: session.is_some_and(|value| value.previous.is_some()),
+    }
+}
+
+/// Next keepalive check after a successful refresh on `provider`.
+fn next_check_after(
+    provider: Channel,
+    credentials: &crate::session::Credentials,
+    now: i64,
+    ahead_secs: i64,
+) -> i64 {
+    let deadline = channel::deadline(provider, credentials);
+    match provider {
+        Channel::Pcmgr => deadline,
+        Channel::Qbbrowser if deadline <= 0 => 0,
+        _ if deadline <= 0 => now + 120,
+        _ => (deadline - ahead_secs).max(now),
+    }
+}
+
 /// Live heartbeat metadata of one device subscription connection.
 #[derive(Debug, Clone)]
 pub struct DeviceHeartbeat {
@@ -339,6 +436,48 @@ impl Remote {
         Ok(session)
     }
 
+    /// Starts a login that updates one existing account in place when the
+    /// confirmed scan is exchanged, instead of creating another account.
+    pub fn begin_login_bound(&self, channel: Channel, bind: Option<&str>) -> Result<LoginSession> {
+        let mut session = self.begin_login_with(channel)?;
+        let Some(bind) = bind.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(session);
+        };
+        if self.find_account_in(None, bind)?.is_none() {
+            self.store.forget_pending(&session.session_id);
+            self.release_unused_session_subscription(&session);
+            return Err(Error::InvalidArgument(
+                "rebind target account was not found".into(),
+            ));
+        }
+        session.bind_account = Some(bind.to_owned());
+        self.store.remember_pending(&session)?;
+        Ok(session)
+    }
+
+    /// A pending login by id, without polling upstream.
+    pub fn pending_login(&self, session_id: &str) -> Result<Option<LoginSession>> {
+        Ok(self
+            .store
+            .pending()?
+            .into_iter()
+            .find(|session| session.session_id == session_id))
+    }
+
+    /// Cancels a pending login, releasing anything reserved for it.
+    pub fn cancel_login(&self, session_id: &str) -> Result<bool> {
+        let pending = self.store.pending()?;
+        let Some(session) = pending
+            .into_iter()
+            .find(|session| session.session_id == session_id)
+        else {
+            return Ok(false);
+        };
+        self.store.forget_pending(session_id);
+        self.release_unused_session_subscription(&session);
+        Ok(true)
+    }
+
     /// Fetches the QR bitmap with the session's cookie jar.
     pub fn qr_image(&self, session: &LoginSession) -> Result<Vec<u8>> {
         let (bytes, cookies) = oauth::image_with_cookies(&session.qr_url, &session.cookies)?;
@@ -435,6 +574,13 @@ impl Remote {
         let outcome = ilink::auth::manual_auth(&auth_buffer, "default")?;
         let launch_buffer = channel::login_buffer(session.product, &credentials, "default")?;
         let (identity, openid) = channel::identity(session.product, &credentials);
+        let now = store::now();
+        let next_check_at = next_check_after(
+            session.product,
+            &credentials,
+            now,
+            DEFAULT_KEEPALIVE_AHEAD_SECS,
+        );
         let mut ilink_session = outcome.session;
         ilink_session.provider = session.product;
         ilink_session.credentials = Some(credentials);
@@ -448,10 +594,17 @@ impl Remote {
             state: AccountState::Online,
             openid,
             device: "default".to_owned(),
-            last_refresh_at: store::now(),
-            updated_at: store::now(),
+            last_refresh_at: now,
+            last_checked_at: now,
+            next_check_at,
+            updated_at: now,
             session: Some(ilink_session),
+            ..Account::default()
         };
+        if let Some(bind) = session.bind_account.as_deref() {
+            self.store.rebind_account_in(None, bind, account)?;
+            return Ok(());
+        }
         self.store.save_account(account)
     }
 
@@ -480,13 +633,23 @@ impl Remote {
     /// server calls this every couple of minutes and a sequential loop over four
     /// accounts can outlast the interval.
     pub fn keepalive_all(&self, ahead_secs: i64) -> Vec<Result<Account>> {
+        self.keepalive_all_named(ahead_secs)
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect()
+    }
+
+    /// Renews every remembered account that is due, keeping the account key
+    /// beside each result so the server can publish per-account events.
+    pub fn keepalive_all_named(&self, ahead_secs: i64) -> Vec<(String, Result<Account>)> {
         let accounts = match self.store.accounts() {
             Ok(accounts) => accounts,
-            Err(err) => return vec![Err(err)],
+            Err(err) => return vec![("".to_owned(), Err(err))],
         };
         if accounts.is_empty() {
             return Vec::new();
         }
+        let keys: Vec<String> = accounts.iter().map(keepalive_key).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Result<Account>>>> =
             Mutex::new((0..accounts.len()).map(|_| None).collect());
@@ -509,7 +672,11 @@ impl Remote {
             .into_inner()
             .unwrap_or_else(|err| err.into_inner())
             .into_iter()
-            .flatten()
+            .enumerate()
+            .filter_map(|(index, result)| {
+                let key = keys.get(index).cloned().unwrap_or_default();
+                result.map(|outcome| (key, outcome))
+            })
             .collect()
     }
 
@@ -573,10 +740,21 @@ impl Remote {
         if let Err(err) = channel::refresh(provider, &mut credentials) {
             // Only a definitive credential rejection marks the account expired;
             // a network or proxy failure says nothing about the session.
-            if definitive_credential_failure(&err) {
+            let checked_at = store::now();
+            let stale = definitive_credential_failure(&err);
+            if stale {
                 account.state = AccountState::Stale;
-                account.updated_at = store::now();
-                self.store.update_existing(&expected, account)?;
+            }
+            account.last_checked_at = checked_at;
+            account.last_error_code = err.code().to_owned();
+            account.last_error = err.to_string();
+            account.last_error_at = checked_at;
+            account.next_check_at = keepalive_retry_at_after(&err, account);
+            account.updated_at = checked_at;
+            // Best effort: if a re-scan replaced this record during the network
+            // call, that newer record must win and its health stays intact.
+            let _ = self.store.update_existing(&expected, account);
+            if stale {
                 if let Some((provider, guid)) = account_subscription_target(account) {
                     self.release_unused_device_subscription(provider, &guid);
                 }
@@ -589,9 +767,6 @@ impl Remote {
         let renewed = credentials.expires_at != original_expires_at
             || credentials.access_token != original_access
             || credentials.refresh_token != original_refresh;
-        if !renewed && account.state == AccountState::Online {
-            return Ok(());
-        }
 
         // A re-scan during the network call must win: its account and credentials
         // are newer than the ones this refresh rotated.
@@ -602,17 +777,47 @@ impl Remote {
             ));
         }
 
+        let checked_at = store::now();
+        let next_check_at = next_check_after(provider, &credentials, checked_at, ahead_secs);
+        if !renewed && account.state == AccountState::Online {
+            if account.last_checked_at != checked_at
+                || account.next_check_at != next_check_at
+                || !account.last_error.is_empty()
+                || !account.last_error_code.is_empty()
+            {
+                account.last_checked_at = checked_at;
+                account.next_check_at = next_check_at;
+                account.last_error.clear();
+                account.last_error_code.clear();
+                account.last_error_at = 0;
+                let _ = self.store.update_existing(&expected, account);
+            }
+            return Ok(());
+        }
+
         // Save the rotated credentials BEFORE doing any further network work.
         // A later buffer failure must never lose the new access token.
         let mut session = account
             .session
             .take()
             .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
+        if renewed {
+            // Keep the pre-rotation snapshot so a failed call can recover without
+            // scanning again. Nested checkpoints are flattened to one level.
+            let mut checkpoint = session.clone();
+            checkpoint.previous = None;
+            session.previous = Some(Box::new(checkpoint));
+        }
         session.credentials = Some(credentials);
         account.session = Some(session);
         account.state = AccountState::Online;
-        account.last_refresh_at = store::now();
-        account.updated_at = account.last_refresh_at;
+        account.last_refresh_at = checked_at;
+        account.last_checked_at = checked_at;
+        account.next_check_at = next_check_at;
+        account.last_error.clear();
+        account.last_error_code.clear();
+        account.last_error_at = 0;
+        account.updated_at = checked_at;
         // Official token keepalive does not obtain a new iLink login buffer.
         // Buffer recovery happens on demand, when a protocol call needs it.
         self.store.update_existing(&expected, account)
@@ -637,6 +842,87 @@ impl Remote {
     /// Every remembered account, newest first.
     pub fn accounts(&self) -> Result<Vec<Account>> {
         self.store.accounts()
+    }
+
+    /// Resolves one remembered account by provider filter and identity.
+    fn find_account_in(
+        &self,
+        provider: Option<Channel>,
+        identity: &str,
+    ) -> Result<Option<Account>> {
+        let accounts = self.store.accounts()?;
+        let mut matches = accounts
+            .iter()
+            .filter(|account| store::account_matches(account, provider, identity));
+        let Some(found) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(Error::InvalidArgument(
+                "ambiguous account; specify provider and identity".into(),
+            ));
+        }
+        Ok(Some(found.clone()))
+    }
+
+    /// Public health of one remembered account.
+    pub fn health_in(
+        &self,
+        provider: Option<Channel>,
+        identity: &str,
+    ) -> Result<Option<AccountHealth>> {
+        Ok(self
+            .find_account_in(provider, identity)?
+            .map(|account| account_health(&account, store::now())))
+    }
+
+    /// Public health of every remembered account, newest first.
+    pub fn health_all(&self) -> Result<Vec<AccountHealth>> {
+        let now = store::now();
+        Ok(self
+            .store
+            .accounts()?
+            .iter()
+            .map(|account| account_health(account, now))
+            .collect())
+    }
+
+    /// Restores the session snapshot saved before the latest rotation. The
+    /// rejected session is kept as the new checkpoint, so a recovery can be
+    /// undone if it turns out the rotated credentials were already valid.
+    pub fn restore_checkpoint_in(
+        &self,
+        provider: Option<Channel>,
+        identity: &str,
+    ) -> Result<Option<Account>> {
+        let Some(account) = self.find_account_in(provider, identity)? else {
+            return Ok(None);
+        };
+        let expected = account.clone();
+        let mut next = account;
+        let session = next
+            .session
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgument("account has no iLink session".to_owned()))?;
+        let Some(previous) = session.previous.take() else {
+            return Err(Error::InvalidArgument(
+                "no session checkpoint is available".to_owned(),
+            ));
+        };
+        let mut rejected = session.clone();
+        rejected.previous = None;
+        let mut restored = *previous;
+        restored.previous = Some(Box::new(rejected));
+        *session = restored;
+        let now = store::now();
+        next.last_checked_at = now;
+        next.next_check_at = 0;
+        next.last_error.clear();
+        next.last_error_code.clear();
+        next.last_error_at = 0;
+        next.updated_at = now;
+        self.store.update_existing(&expected, &next)?;
+        Ok(Some(next))
     }
 
     /// Runs `wx.login` for `appid` using the signed-in session and returns the code.
@@ -678,6 +964,33 @@ impl Remote {
             }
         }
         Ok(deleted)
+    }
+
+    /// Replaces one existing account's authorization in place (rebind).
+    pub fn rebind_account_in(
+        &self,
+        provider: Option<Channel>,
+        target_identity: &str,
+        replacement: Account,
+    ) -> Result<Account> {
+        self.store
+            .rebind_account_in(provider, target_identity, replacement)
+    }
+
+    /// Merges a duplicate source account into a target on the same channel.
+    pub fn merge_account_in(
+        &self,
+        source_provider: Option<Channel>,
+        source_identity: &str,
+        target_provider: Option<Channel>,
+        target_identity: &str,
+    ) -> Result<Account> {
+        self.store.merge_account_in(
+            source_provider,
+            source_identity,
+            target_provider,
+            target_identity,
+        )
     }
 
     /// Whether any account is signed in.
@@ -1224,5 +1537,118 @@ mod tests {
         assert_eq!(targets[1].0, "gameassist");
         assert_eq!(targets[1].1, "fedcba9876543210fedcba9876543210");
         assert_eq!(targets[1].2, bound_qimei);
+    }
+
+    fn usable_account(provider: Channel) -> Account {
+        let mut account = due_account(provider);
+        if let Some(session) = account.session.as_mut() {
+            session.app_session_key = "aa".to_owned();
+            session.device_id = "bb".to_owned();
+        }
+        account
+    }
+
+    #[test]
+    fn health_reports_expiry_login_requirement_and_last_error() {
+        let now = store::now();
+        let account = usable_account(Channel::Appstore);
+        let health = account_health(&account, now);
+        assert!(health.healthy);
+        assert!(!health.requires_login);
+        assert!(health.session_usable);
+        assert!(health.expires_at > now);
+        assert!(health.expires_in > 0);
+        assert!(health.last_error.is_none());
+        assert!(!health.checkpoint_available);
+
+        let mut stale = usable_account(Channel::Appstore);
+        stale.state = AccountState::Stale;
+        stale.last_error_code = "upstream_rejected".to_owned();
+        stale.last_error = "token revoked".to_owned();
+        stale.last_error_at = now - 5;
+        let health = account_health(&stale, now);
+        assert!(!health.healthy);
+        assert!(health.requires_login);
+        let error = health.last_error.expect("error recorded");
+        assert_eq!(error.code, "upstream_rejected");
+        assert_eq!(error.at, now - 5);
+
+        let mut expired = usable_account(Channel::Appstore);
+        if let Some(credentials) = expired
+            .session
+            .as_mut()
+            .and_then(|s| s.credentials.as_mut())
+        {
+            credentials.expires_at = now - 1;
+        }
+        let health = account_health(&expired, now);
+        assert!(
+            !health.healthy,
+            "expired credentials must not report healthy"
+        );
+        assert_eq!(health.expires_in, 0);
+    }
+
+    #[test]
+    fn a_health_lookup_finds_one_account_and_refuses_ambiguity() {
+        let (_dir, remote) = remote();
+        let account = usable_account(Channel::Appstore);
+        remote.store().save_account(account.clone()).unwrap();
+        let found = remote
+            .health_in(None, account.effective_identity())
+            .unwrap()
+            .expect("registered account");
+        assert_eq!(found.identity, account.effective_identity());
+        assert!(
+            remote
+                .health_in(None, "appstore:missing")
+                .unwrap()
+                .is_none(),
+            "unknown identity is absent, not an error"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_restores_the_previous_session_and_keeps_the_rejected_one() {
+        let (_dir, remote) = remote();
+        let account = usable_account(Channel::Appstore);
+        let mut old_session = account.session.clone().unwrap();
+        if let Some(credentials) = old_session.credentials.as_mut() {
+            credentials.access_token = "previous".to_owned();
+        }
+        let mut saved = account.clone();
+        saved.session.as_mut().unwrap().previous = Some(Box::new(old_session));
+        remote.store().save_account(saved).unwrap();
+        assert!(remote.health_all().unwrap()[0].checkpoint_available);
+
+        let restored = remote
+            .restore_checkpoint_in(Some(Channel::Appstore), account.effective_identity())
+            .unwrap()
+            .expect("restored");
+        let restored_session = restored.session.clone().unwrap();
+        assert_eq!(
+            restored_session.credentials.as_ref().unwrap().access_token,
+            "previous"
+        );
+        assert!(
+            restored_session.previous.is_some(),
+            "the rejected session is kept so recovery can be undone"
+        );
+
+        // Restoring again swaps back to the rejected session.
+        let back = remote
+            .restore_checkpoint_in(Some(Channel::Appstore), account.effective_identity())
+            .unwrap()
+            .expect("swapped back");
+        assert_eq!(
+            back.session
+                .as_ref()
+                .unwrap()
+                .credentials
+                .as_ref()
+                .unwrap()
+                .access_token,
+            "at"
+        );
     }
 }

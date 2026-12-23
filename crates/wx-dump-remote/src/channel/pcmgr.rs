@@ -1058,6 +1058,7 @@ mod tests {
         let session = LoginSession {
             session_id: "s".to_owned(),
             login_id: None,
+            bind_account: None,
             qr_url: "u".to_owned(),
             state: "233".to_owned(),
             product: Channel::Pcmgr,

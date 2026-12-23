@@ -120,6 +120,11 @@ async fn capabilities() -> Response {
                 "search": true,
                 "export": true,
                 "events": true,
+                "loginTasks": true,
+                "loginEvents": true,
+                "accountMerge": true,
+                "accountRebind": true,
+                "sessionRecovery": true,
             },
             "version": wx_dump_core::VERSION,
         }),
@@ -843,13 +848,27 @@ fn remote_routes() -> Router<AppState> {
         )
         .route("/ilink/channels", get(ilink_channels))
         .route("/ilink/accounts", get(ilink_accounts))
+        .route("/ilink/accounts/health", get(ilink_accounts_health))
         .route("/ilink/account", delete(ilink_account_delete))
         .route("/ilink/account/select", post(ilink_account_select))
+        .route("/ilink/account/merge", post(ilink_account_merge))
         .route("/ilink/account/keepalive", post(ilink_account_keepalive))
+        .route(
+            "/ilink/account/{identity}/health",
+            get(ilink_account_health),
+        )
+        .route(
+            "/ilink/account/{identity}/recover",
+            post(ilink_account_recover),
+        )
         .route("/ilink/transfer", post(ilink_transfer))
         .route("/ilink/account/{openid}", delete(ilink_account_delete_one))
         .route("/ilink/login/qr", post(ilink_login_qr))
         .route("/ilink/login/check", post(ilink_login_check))
+        .route(
+            "/ilink/login/{session}",
+            get(ilink_login_status).delete(ilink_login_cancel),
+        )
         .route("/ilink/qr.svg", get(ilink_qr_svg))
         .route("/ilink/recent", get(ilink_recent))
         .route("/ilink/info", post(ilink_info))
@@ -1186,6 +1205,8 @@ mod remote_impl {
             "providerName": account.provider.name(),
             "identity": account.effective_identity(),
             "lastRefreshAt": account.last_refresh_at,
+            "lastCheckedAt": account.last_checked_at,
+            "nextCheckAt": account.next_check_at,
             "updatedAt": account.updated_at,
             "current": current,
         });
@@ -1370,6 +1391,193 @@ mod remote_impl {
             Err(err) => internal_error("ilink account launch-context", &err.to_string()),
         }
     }
+    /// Public health of one remembered account, including expiry and failure details.
+    pub(super) async fn account_health(
+        Path(identity): Path<String>,
+        Query(query): Query<HealthQuery>,
+    ) -> Response {
+        let identity = identity.trim().to_owned();
+        if identity.is_empty() {
+            return failure(
+                "ilink account health",
+                "invalid_argument",
+                "identity is required",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        let provider = match parse_provider(query.provider.as_deref()) {
+            Ok(provider) => provider,
+            Err(message) => {
+                return failure(
+                    "ilink account health",
+                    "invalid_argument",
+                    &message,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            remote.health_in(provider, &identity)
+        })
+        .await
+        {
+            Ok(Ok(Some(health))) => success("ilink account health", health),
+            Ok(Ok(None)) => failure(
+                "ilink account health",
+                "unknown_account",
+                "no remembered account with that identity",
+                None,
+                StatusCode::NOT_FOUND,
+            ),
+            Ok(Err(err)) => remote_failure("ilink account health", &err),
+            Err(err) => internal_error("ilink account health", &err.to_string()),
+        }
+    }
+
+    /// Public health of every remembered account.
+    pub(super) async fn accounts_health() -> Response {
+        match tokio::task::spawn_blocking(|| {
+            let remote = client()?;
+            let list = remote.health_all()?;
+            Ok::<_, wx_dump_remote::Error>(list)
+        })
+        .await
+        {
+            Ok(Ok(list)) => success("ilink accounts health", json!({ "accounts": list })),
+            Ok(Err(err)) => remote_failure("ilink accounts health", &err),
+            Err(err) => internal_error("ilink accounts health", &err.to_string()),
+        }
+    }
+
+    /// Restores the session checkpoint saved before the latest rotation.
+    pub(super) async fn account_recover(
+        Path(identity): Path<String>,
+        Json(body): Json<RecoverBody>,
+    ) -> Response {
+        let identity = identity.trim().to_owned();
+        if identity.is_empty() {
+            return failure(
+                "ilink account recover",
+                "invalid_argument",
+                "identity is required",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        let provider = match parse_provider(body.provider.as_deref()) {
+            Ok(provider) => provider,
+            Err(message) => {
+                return failure(
+                    "ilink account recover",
+                    "invalid_argument",
+                    &message,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            remote.restore_checkpoint_in(provider, &identity)
+        })
+        .await
+        {
+            Ok(Ok(Some(account))) => success(
+                "ilink account recover",
+                json!({ "recovered": true, "account": account_json(&account, true) }),
+            ),
+            Ok(Ok(None)) => failure(
+                "ilink account recover",
+                "unknown_account",
+                "no remembered account with that identity",
+                None,
+                StatusCode::NOT_FOUND,
+            ),
+            Ok(Err(err)) => remote_failure("ilink account recover", &err),
+            Err(err) => internal_error("ilink account recover", &err.to_string()),
+        }
+    }
+
+    /// Merges a duplicate source account's authorization into a target on the same channel.
+    pub(super) async fn account_merge(Json(body): Json<MergeBody>) -> Response {
+        let Some(source) = body
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        else {
+            return failure(
+                "ilink account merge",
+                "invalid_argument",
+                "source identity is required",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
+        };
+        let Some(target) = body
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        else {
+            return failure(
+                "ilink account merge",
+                "invalid_argument",
+                "target identity is required",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
+        };
+        let source_provider = match parse_provider(body.source_provider.as_deref()) {
+            Ok(provider) => provider,
+            Err(message) => {
+                return failure(
+                    "ilink account merge",
+                    "invalid_argument",
+                    &message,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        };
+        let target_provider = match parse_provider(body.target_provider.as_deref()) {
+            Ok(provider) => provider,
+            Err(message) => {
+                return failure(
+                    "ilink account merge",
+                    "invalid_argument",
+                    &message,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            let merged =
+                remote.merge_account_in(source_provider, &source, target_provider, &target)?;
+            let current = remote.store().account()?;
+            Ok::<_, wx_dump_remote::Error>((merged, current))
+        })
+        .await
+        {
+            Ok(Ok((merged, current))) => success(
+                "ilink account merge",
+                json!({
+                    "merged": true,
+                    "account": account_row(&merged, current.as_ref()),
+                }),
+            ),
+            Ok(Err(err)) => remote_failure("ilink account merge", &err),
+            Err(err) => internal_error("ilink account merge", &err.to_string()),
+        }
+    }
+
     pub(super) async fn account_delete() -> Response {
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
@@ -1533,9 +1741,10 @@ mod remote_impl {
                 }
             },
         };
+        let rebind = body.rebind;
         match tokio::task::spawn_blocking(move || {
             let remote = client()?;
-            let session = remote.begin_login_with(channel)?;
+            let session = remote.begin_login_bound(channel, rebind.as_deref())?;
             // Hand the caller the login image inline; a headless consumer can still show it.
             let image = remote.qr_image(&session).ok();
             Ok::<_, wx_dump_remote::Error>((session, image))
@@ -1546,10 +1755,19 @@ mod remote_impl {
                 if let Ok(mut logins) = state.logins.lock() {
                     logins.insert(
                         session.session_id.clone(),
-                        crate::state::LoginSession { created_at: now() },
+                        crate::state::LoginSession {
+                            created_at: now(),
+                            product: session.product.id().to_owned(),
+                            last_status: "waiting".to_owned(),
+                        },
                     );
                 }
-                state.events.publish("info", "login QR code issued");
+                state.events.publish_typed(
+                    Some("login.created"),
+                    "info",
+                    format!("login QR code issued ({})", session.product.id()),
+                    None,
+                );
                 let image_url = image
                     .map(|bytes| {
                         let mime = if bytes.starts_with(&[0xff, 0xd8]) {
@@ -1569,6 +1787,7 @@ mod remote_impl {
                         "expiresIn": session.remaining(),
                         "product": session.product.id(),
                         "channelName": session.product.name(),
+                        "rebind": session.bind_account,
                     }),
                 )
             }
@@ -1591,31 +1810,82 @@ mod remote_impl {
         {
             Ok(Ok(status)) => {
                 let confirmed = matches!(status, wx_dump_remote::LoginStatus::Authorized { .. });
-                if confirmed {
-                    let session = state
-                        .logins
-                        .lock()
-                        .ok()
-                        .and_then(|mut logins| logins.remove(&pending_id));
-                    match session {
-                        Some(session) => state.events.publish(
-                            "info",
-                            format!("login confirmed after {}s", now() - session.created_at),
-                        ),
-                        None => state.events.publish("info", "login confirmed"),
+                let (state_name, message, error_code): (&str, Option<&str>, Option<&str>) =
+                    match &status {
+                        wx_dump_remote::LoginStatus::Waiting => ("waiting", None, None),
+                        wx_dump_remote::LoginStatus::Scanned => ("scanned", None, None),
+                        wx_dump_remote::LoginStatus::Authorized { .. } => ("confirmed", None, None),
+                        wx_dump_remote::LoginStatus::Expired => {
+                            ("expired", Some("二维码已过期"), Some("qr_expired"))
+                        }
+                        wx_dump_remote::LoginStatus::Cancelled => {
+                            ("cancelled", Some("已取消"), Some("login_cancelled"))
+                        }
                     };
-                }
-                let (state_name, message): (&str, Option<String>) = match status {
-                    wx_dump_remote::LoginStatus::Waiting => ("waiting", None),
-                    wx_dump_remote::LoginStatus::Scanned => ("scanned", None),
-                    wx_dump_remote::LoginStatus::Authorized { .. } => ("confirmed", None),
+                match &status {
+                    wx_dump_remote::LoginStatus::Scanned => {
+                        let previous = state.logins.lock().ok().and_then(|logins| {
+                            logins.get(&pending_id).map(|s| s.last_status.clone())
+                        });
+                        if previous.as_deref() != Some("scanned") {
+                            if let Ok(mut logins) = state.logins.lock() {
+                                if let Some(entry) = logins.get_mut(&pending_id) {
+                                    entry.last_status = "scanned".to_owned();
+                                }
+                            }
+                            state.events.publish_typed(
+                                Some("login.scanned"),
+                                "info",
+                                "login QR scanned on the phone",
+                                None,
+                            );
+                        }
+                    }
+                    wx_dump_remote::LoginStatus::Authorized { .. } => {
+                        let session = state
+                            .logins
+                            .lock()
+                            .ok()
+                            .and_then(|mut logins| logins.remove(&pending_id));
+                        match session {
+                            Some(session) => state.events.publish_typed(
+                                Some("login.confirmed"),
+                                "info",
+                                format!("login confirmed after {}s", now() - session.created_at),
+                                None,
+                            ),
+                            None => state.events.publish_typed(
+                                Some("login.confirmed"),
+                                "info",
+                                "login confirmed",
+                                None,
+                            ),
+                        };
+                    }
                     wx_dump_remote::LoginStatus::Expired => {
-                        ("expired", Some("二维码已过期".to_owned()))
+                        if let Ok(mut logins) = state.logins.lock() {
+                            logins.remove(&pending_id);
+                        }
+                        state.events.publish_typed(
+                            Some("login.expired"),
+                            "warn",
+                            "login QR expired",
+                            None,
+                        );
                     }
                     wx_dump_remote::LoginStatus::Cancelled => {
-                        ("cancelled", Some("已取消".to_owned()))
+                        if let Ok(mut logins) = state.logins.lock() {
+                            logins.remove(&pending_id);
+                        }
+                        state.events.publish_typed(
+                            Some("login.cancelled"),
+                            "info",
+                            "login cancelled on the phone",
+                            None,
+                        );
                     }
-                };
+                    wx_dump_remote::LoginStatus::Waiting => {}
+                }
                 let account = if confirmed {
                     client()
                         .ok()
@@ -1631,11 +1901,108 @@ mod remote_impl {
                         "avatar": account.as_ref().map(|a| a.avatar.clone()),
                         "openid": account.as_ref().and_then(|a| a.openid.clone()),
                         "message": message,
+                        "errorCode": error_code,
+                        "requiresLogin": error_code.is_some(),
                     }),
                 )
             }
-            Ok(Err(err)) => remote_failure("ilink login check", &err),
+            Ok(Err(err)) => {
+                state.events.publish_typed(
+                    Some("login.failed"),
+                    "error",
+                    format!("login check failed: {}: {err}", err.code()),
+                    None,
+                );
+                remote_failure("ilink login check", &err)
+            }
             Err(err) => internal_error("ilink login check", &err.to_string()),
+        }
+    }
+
+    /// Reports the state of a pending login without polling upstream.
+    pub(super) async fn login_status(Path(session_id): Path<String>) -> Response {
+        let wanted = session_id.trim().to_owned();
+        if wanted.is_empty() {
+            return failure(
+                "ilink login status",
+                "invalid_argument",
+                "session id is required",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            remote.pending_login(&wanted)
+        })
+        .await
+        {
+            Ok(Ok(Some(session))) => {
+                let remaining = session.remaining();
+                let expired = remaining == 0;
+                success(
+                    "ilink login status",
+                    json!({
+                        "sessionId": session.session_id,
+                        "status": if expired { "expired" } else { "waiting" },
+                        "product": session.product.id(),
+                        "channelName": session.product.name(),
+                        "expiresIn": remaining,
+                        "rebind": session.bind_account,
+                        "errorCode": if expired { Some("qr_expired") } else { None },
+                        "requiresLogin": expired,
+                    }),
+                )
+            }
+            Ok(Ok(None)) => failure(
+                "ilink login status",
+                "unknown_login",
+                "that login session is not active",
+                None,
+                StatusCode::NOT_FOUND,
+            ),
+            Ok(Err(err)) => remote_failure("ilink login status", &err),
+            Err(err) => internal_error("ilink login status", &err.to_string()),
+        }
+    }
+
+    /// Cancels a pending login task and its reserved device identity.
+    pub(super) async fn login_cancel(
+        State(state): State<AppState>,
+        Path(session_id): Path<String>,
+    ) -> Response {
+        let wanted = session_id.trim().to_owned();
+        let id = wanted.clone();
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            remote.cancel_login(&wanted)
+        })
+        .await
+        {
+            Ok(Ok(true)) => {
+                if let Ok(mut logins) = state.logins.lock() {
+                    logins.remove(&id);
+                }
+                state.events.publish_typed(
+                    Some("login.cancelled"),
+                    "info",
+                    format!("login cancelled: {id}"),
+                    None,
+                );
+                success(
+                    "ilink login cancel",
+                    json!({ "cancelled": true, "sessionId": id }),
+                )
+            }
+            Ok(Ok(false)) => failure(
+                "ilink login cancel",
+                "unknown_login",
+                "that login session is not active",
+                None,
+                StatusCode::NOT_FOUND,
+            ),
+            Ok(Err(err)) => remote_failure("ilink login cancel", &err),
+            Err(err) => internal_error("ilink login cancel", &err.to_string()),
         }
     }
 
@@ -1962,6 +2329,10 @@ mod remote_impl {
         /// Accepted for compatibility; the native client reads proxy variables itself.
         #[allow(dead_code)]
         proxy: Option<String>,
+        /// Existing account identity to update in place once the scan confirms.
+        /// Absent means a normal login that creates or selects an account.
+        #[serde(alias = "bindAccount", alias = "bind")]
+        rebind: Option<String>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1971,6 +2342,29 @@ mod remote_impl {
         // 422 for a field name is a poor way to learn about camelCase.
         #[serde(alias = "session_id")]
         session_id: String,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct HealthQuery {
+        provider: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct RecoverBody {
+        provider: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct MergeBody {
+        #[serde(alias = "sourceIdentity", alias = "from")]
+        source: Option<String>,
+        #[serde(alias = "targetIdentity", alias = "into")]
+        target: Option<String>,
+        source_provider: Option<String>,
+        target_provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -2089,13 +2483,16 @@ mod remote_impl {
 #[cfg(feature = "remote")]
 use remote_impl::{
     account_delete as ilink_account_delete, account_delete_one as ilink_account_delete_one,
-    account_keepalive as ilink_account_keepalive, account_select as ilink_account_select,
-    accounts as ilink_accounts, channels as ilink_channels, download as ilink_download,
-    icon as ilink_icon, info as ilink_info, launch_context as ilink_launch_context,
-    launch_lease as ilink_launch_lease, login_check as ilink_login_check,
-    login_qr as ilink_login_qr, qr_svg as ilink_qr_svg, recent as ilink_recent,
-    redeem_launch_lease as ilink_redeem_launch_lease, status as ilink_status,
-    transfer as ilink_transfer,
+    account_health as ilink_account_health, account_keepalive as ilink_account_keepalive,
+    account_merge as ilink_account_merge, account_recover as ilink_account_recover,
+    account_select as ilink_account_select, accounts as ilink_accounts,
+    accounts_health as ilink_accounts_health, channels as ilink_channels,
+    download as ilink_download, icon as ilink_icon, info as ilink_info,
+    launch_context as ilink_launch_context, launch_lease as ilink_launch_lease,
+    login_cancel as ilink_login_cancel, login_check as ilink_login_check,
+    login_qr as ilink_login_qr, login_status as ilink_login_status, qr_svg as ilink_qr_svg,
+    recent as ilink_recent, redeem_launch_lease as ilink_redeem_launch_lease,
+    status as ilink_status, transfer as ilink_transfer,
 };
 
 #[cfg(test)]
@@ -2653,5 +3050,177 @@ mod tests {
             StatusCode::OK,
             "the API documentation stays available"
         );
+    }
+
+    #[cfg(feature = "remote")]
+    static REMOTE_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(feature = "remote")]
+    fn stored_account(
+        openid: &str,
+        nick: &str,
+        token: &str,
+        updated: i64,
+    ) -> wx_dump_remote::Account {
+        let session = wx_dump_remote::Session {
+            uin: 7,
+            provider: wx_dump_remote::Channel::Appstore,
+            app_session_key: "aa".to_owned(),
+            device_id: "bb".to_owned(),
+            credentials: Some(wx_dump_remote::session::Credentials {
+                provider: wx_dump_remote::Channel::Appstore,
+                access_token: token.to_owned(),
+                refresh_token: "rt".to_owned(),
+                open_id: openid.to_owned(),
+                expires_at: now() + 3600,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        wx_dump_remote::Account {
+            provider: wx_dump_remote::Channel::Appstore,
+            identity: format!("appstore:{openid}"),
+            nick_name: nick.to_owned(),
+            state: wx_dump_remote::AccountState::Online,
+            openid: Some(openid.to_owned()),
+            updated_at: updated,
+            session: Some(session),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
+    async fn account_health_and_recovery_routes_expose_the_service_contract() {
+        let _guard = REMOTE_HOME_LOCK.lock().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WXAPKG_REMOTE_HOME", remote_dir.path());
+        let remote = wx_dump_remote::Remote::open().unwrap();
+        let account = stored_account("owH", "Healthy", "token", now());
+        remote.store().save_account(account.clone()).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (status, value, _) = call(
+            app(dir.path()),
+            get("/api/ilink/account/appstore:owH/health"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["identity"], json!("appstore:owH"));
+        assert_eq!(value["data"]["healthy"], json!(true));
+        assert_eq!(value["data"]["requiresLogin"], json!(false));
+
+        let (status, value, _) = call(app(dir.path()), get("/api/ilink/accounts/health")).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["accounts"].as_array().unwrap().len(), 1);
+
+        let (status, value, _) = call(
+            app(dir.path()),
+            get("/api/ilink/account/appstore:missing/health"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], json!("unknown_account"));
+
+        let (status, value, _) = call(
+            app(dir.path()),
+            get("/api/ilink/account/appstore:owH/health?provider=nope"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], json!("invalid_argument"));
+
+        // Recovery without a checkpoint is rejected, not a silent no-op.
+        let (status, value, _) = call(
+            app(dir.path()),
+            post_json(
+                "/api/ilink/account/appstore:owH/recover",
+                json!({ "provider": "appstore" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        std::env::remove_var("WXAPKG_REMOTE_HOME");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
+    async fn account_merge_route_moves_the_source_authorization() {
+        let _guard = REMOTE_HOME_LOCK.lock().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WXAPKG_REMOTE_HOME", remote_dir.path());
+        let remote = wx_dump_remote::Remote::open().unwrap();
+        let mut target = stored_account("owT", "Target", "old", 100);
+        target.session = None;
+        remote.store().save_account(target).unwrap();
+        remote
+            .store()
+            .save_account(stored_account("owS", "Source", "fresh", 200))
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (status, value, _) = call(
+            app(dir.path()),
+            post_json(
+                "/api/ilink/account/merge",
+                json!({ "source": "appstore:owS", "target": "appstore:owT" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["merged"], json!(true));
+        assert_eq!(value["data"]["account"]["identity"], json!("appstore:owT"));
+        assert_eq!(remote.accounts().unwrap().len(), 1);
+
+        let (status, value, _) = call(
+            app(dir.path()),
+            post_json(
+                "/api/ilink/account/merge",
+                json!({ "source": "appstore:owS" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], json!("invalid_argument"));
+        std::env::remove_var("WXAPKG_REMOTE_HOME");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
+    async fn login_tasks_can_be_inspected_and_cancelled() {
+        let _guard = REMOTE_HOME_LOCK.lock().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WXAPKG_REMOTE_HOME", remote_dir.path());
+        let remote = wx_dump_remote::Remote::open().unwrap();
+        let session = wx_dump_remote::LoginSession {
+            session_id: "sid-1".to_owned(),
+            login_id: Some("default".to_owned()),
+            bind_account: Some("appstore:owH".to_owned()),
+            qr_url: "https://example/qr".to_owned(),
+            state: "s".to_owned(),
+            product: wx_dump_remote::Channel::Appstore,
+            client_guid: String::new(),
+            identity: Default::default(),
+            cookies: Vec::new(),
+            started_at: now(),
+            expires_in: 240,
+        };
+        remote.store().remember_pending(&session).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (status, value, _) = call(app(dir.path()), get("/api/ilink/login/sid-1")).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["status"], json!("waiting"));
+        assert_eq!(value["data"]["rebind"], json!("appstore:owH"));
+        assert!(value["data"]["expiresIn"].as_u64().unwrap() > 0);
+
+        let (status, value, _) = call(app(dir.path()), delete("/api/ilink/login/sid-1")).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"]["cancelled"], json!(true));
+
+        let (status, value, _) = call(app(dir.path()), get("/api/ilink/login/sid-1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], json!("unknown_login"));
+        std::env::remove_var("WXAPKG_REMOTE_HOME");
     }
 }

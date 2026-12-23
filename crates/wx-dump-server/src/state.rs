@@ -50,9 +50,12 @@ pub struct LaunchLease {
 
 /// A login attempt that is currently being polled by a client.
 pub struct LoginSession {
-    /// Account identifier being bound.
     /// Unix timestamp of creation.
     pub created_at: i64,
+    /// Channel id this login was issued on.
+    pub product: String,
+    /// Last state reported by polling (`waiting`/`scanned`).
+    pub last_status: String,
 }
 
 impl AppState {

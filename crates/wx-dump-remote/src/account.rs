@@ -72,6 +72,21 @@ pub struct Account {
     /// Unix seconds of the last successful refresh.
     #[serde(default)]
     pub last_refresh_at: i64,
+    /// Unix seconds of the last keepalive check that reached the service.
+    #[serde(default)]
+    pub last_checked_at: i64,
+    /// Unix seconds when the next scheduled keepalive check is due, when known.
+    #[serde(default)]
+    pub next_check_at: i64,
+    /// Stable code of the most recent keepalive failure.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error_code: String,
+    /// Message of the most recent keepalive failure.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+    /// Unix seconds of the most recent keepalive failure.
+    #[serde(default)]
+    pub last_error_at: i64,
     /// Unix seconds of the last write.
     #[serde(default)]
     pub updated_at: i64,
@@ -100,6 +115,11 @@ impl Default for Account {
             openid: None,
             device: default_device(),
             last_refresh_at: 0,
+            last_checked_at: 0,
+            next_check_at: 0,
+            last_error_code: String::new(),
+            last_error: String::new(),
+            last_error_at: 0,
             updated_at: 0,
             session: None,
         }

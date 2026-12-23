@@ -157,9 +157,43 @@ fn start_keepalive_task(state: state::AppState) {
                     continue;
                 }
             };
-            let results = remote.keepalive_all(ahead);
-            let ok = results.iter().filter(|r| r.is_ok()).count();
-            let failed = results.len() - ok;
+            let results = remote.keepalive_all_named(ahead);
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for (key, result) in &results {
+                let identity = key.split_once(':').map(|(_, id)| id).unwrap_or(key);
+                match result {
+                    Ok(account) => {
+                        ok += 1;
+                        state.events.publish_typed(
+                            Some("account.keepalive"),
+                            "info",
+                            format!("keepalive ok: {} ({})", account.nick_name, identity),
+                            Some(identity),
+                        );
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        let stale = remote
+                            .health_in(None, identity)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|health| health.requires_login);
+                        let kind = if stale {
+                            "account.expired"
+                        } else {
+                            "account.keepalive.failed"
+                        };
+                        let level = if stale { "error" } else { "warn" };
+                        state.events.publish_typed(
+                            Some(kind),
+                            level,
+                            format!("keepalive failed: {identity}: {err}"),
+                            Some(identity),
+                        );
+                    }
+                }
+            }
             if failed == 0 {
                 state
                     .events
@@ -167,7 +201,7 @@ fn start_keepalive_task(state: state::AppState) {
             } else {
                 let first_error = results
                     .iter()
-                    .find_map(|r| r.as_ref().err())
+                    .find_map(|(_, r)| r.as_ref().err())
                     .map(ToString::to_string)
                     .unwrap_or_default();
                 state.events.publish(
