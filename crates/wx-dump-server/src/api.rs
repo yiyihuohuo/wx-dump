@@ -50,6 +50,7 @@ pub const PROTOCOL: u32 = 1;
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .route("/capabilities", get(capabilities))
         .route("/config", get(config))
         .route("/scan", get(scan_programs))
         .route("/inspect", post(inspect_containers))
@@ -102,6 +103,28 @@ async fn service_index() -> Response {
     )
 }
 
+/// Returns the stable public capability contract used by workbench clients.
+async fn capabilities() -> Response {
+    success(
+        "capabilities",
+        json!({
+            "apiVersion": "v1",
+            "accountOwner": "wx-dump",
+            "capabilities": {
+                "accounts": true,
+                "login": true,
+                "loginCallback": true,
+                "keepalive": true,
+                "accountHealth": true,
+                "launchLease": false,
+                "search": false,
+                "export": true,
+                "events": true,
+            },
+            "version": wx_dump_core::VERSION,
+        }),
+    )
+}
 /// Advertises the envelope version on every response, including error and asset ones.
 async fn add_protocol_header(
     request: axum::extract::Request,
