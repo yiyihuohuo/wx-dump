@@ -31,12 +31,11 @@ pub mod account;
 pub(crate) mod appstore_attribute;
 pub(crate) mod appstore_device;
 pub(crate) mod appstore_subscription;
-pub(crate) mod gameassist_device;
-pub(crate) mod syzs_attribute;
 pub mod challenge;
 pub mod channel;
 pub mod cookiejar;
 pub mod error;
+pub(crate) mod gameassist_device;
 pub(crate) mod http;
 pub mod ilink;
 pub mod meta;
@@ -45,6 +44,7 @@ pub mod pb;
 pub mod sec;
 pub mod session;
 pub mod store;
+pub(crate) mod syzs_attribute;
 pub mod ual;
 pub mod wxa;
 
@@ -124,7 +124,12 @@ fn keepalive_retry_at_after(err: &Error, account: &Account) -> i64 {
         .session
         .as_ref()
         .and_then(|session| session.credentials.as_ref())
-        .map(|credentials| (credentials.provider, channel::deadline(credentials.provider, credentials)))
+        .map(|credentials| {
+            (
+                credentials.provider,
+                channel::deadline(credentials.provider, credentials),
+            )
+        })
         .unwrap_or((account.provider, 0));
     now + keepalive_retry_delay(provider, err, deadline, now)
 }
@@ -212,12 +217,7 @@ pub fn lookup_device_subscription(product: &str, guid: &str) -> Option<DeviceHea
 /// subscription daemon's effective timing.
 pub fn device_subscription_summary() -> (usize, usize, u64, u64) {
     let (active, connected, interval, timeout) = appstore_subscription::subscription_summary();
-    (
-        active,
-        connected,
-        interval.as_secs(),
-        timeout.as_secs(),
-    )
+    (active, connected, interval.as_secs(), timeout.as_secs())
 }
 
 /// Configures the subscription heartbeat interval and Pong wait timeout;
@@ -347,7 +347,11 @@ impl Remote {
     }
 
     /// Keeps the shared QR cookie jar in the resumable pending session.
-    fn remember_session_cookies(&self, session: &LoginSession, cookies: &[crate::cookiejar::Cookie]) {
+    fn remember_session_cookies(
+        &self,
+        session: &LoginSession,
+        cookies: &[crate::cookiejar::Cookie],
+    ) {
         if cookies == session.cookies.as_slice() {
             return;
         }
@@ -719,11 +723,7 @@ impl Remote {
             else {
                 continue;
             };
-            if credentials
-                .device_guid
-                .trim()
-                .eq_ignore_ascii_case(guid)
-            {
+            if credentials.device_guid.trim().eq_ignore_ascii_case(guid) {
                 return;
             }
         }
@@ -1128,10 +1128,22 @@ mod tests {
     #[test]
     fn retry_delay_shortens_as_the_deadline_closes() {
         let upstream = Error::Upstream("refused".to_owned());
-        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 1_000, 0), 300);
-        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 200, 0), 85);
-        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 10, 0), 30);
-        assert_eq!(keepalive_retry_delay(Channel::Appstore, &upstream, 0, 0), 900);
+        assert_eq!(
+            keepalive_retry_delay(Channel::Appstore, &upstream, 1_000, 0),
+            300
+        );
+        assert_eq!(
+            keepalive_retry_delay(Channel::Appstore, &upstream, 200, 0),
+            85
+        );
+        assert_eq!(
+            keepalive_retry_delay(Channel::Appstore, &upstream, 10, 0),
+            30
+        );
+        assert_eq!(
+            keepalive_retry_delay(Channel::Appstore, &upstream, 0, 0),
+            900
+        );
         assert_eq!(
             keepalive_retry_delay(
                 Channel::Appstore,
@@ -1178,12 +1190,20 @@ mod tests {
     fn restore_targets_skip_stale_and_use_the_configured_appstore_qimei() {
         let bound_qimei = "a".repeat(36);
         let mut appstore = due_account(Channel::Appstore);
-        if let Some(credentials) = appstore.session.as_mut().and_then(|s| s.credentials.as_mut()) {
+        if let Some(credentials) = appstore
+            .session
+            .as_mut()
+            .and_then(|s| s.credentials.as_mut())
+        {
             credentials.device_guid = "0123456789abcdef0123456789abcdef".to_owned();
             credentials.device_qimei36 = bound_qimei.clone();
         }
         let mut gameassist = due_account(Channel::GameAssist);
-        if let Some(credentials) = gameassist.session.as_mut().and_then(|s| s.credentials.as_mut()) {
+        if let Some(credentials) = gameassist
+            .session
+            .as_mut()
+            .and_then(|s| s.credentials.as_mut())
+        {
             credentials.device_guid = "fedcba9876543210fedcba9876543210".to_owned();
             credentials.device_qimei36 = bound_qimei.clone();
         }

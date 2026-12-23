@@ -242,8 +242,12 @@ pub fn begin_with_device(
     };
     let url = channel::qr_url(spec, &state);
 
-    let (body, cookies) =
-        fetch_with_jar(&url, Duration::from_secs(20), channel::qr_user_agent(spec), &[])?;
+    let (body, cookies) = fetch_with_jar(
+        &url,
+        Duration::from_secs(20),
+        channel::qr_user_agent(spec),
+        &[],
+    )?;
     let html = String::from_utf8_lossy(&body);
     let Some(uuid) = parse_uuid(&html) else {
         return Err(Error::Protocol(
@@ -271,12 +275,14 @@ pub fn begin(login_id: Option<&str>) -> Result<LoginSession> {
 }
 
 /// Downloads every QR bitmap with the session's cookie jar.
-pub fn image_with_cookies(
-    qr_url: &str,
-    cookies: &[Cookie],
-) -> Result<(Vec<u8>, Vec<Cookie>)> {
+pub fn image_with_cookies(qr_url: &str, cookies: &[Cookie]) -> Result<(Vec<u8>, Vec<Cookie>)> {
     // Reference `FetchQRCodeImage` sends no User-Agent, so Go's default is used.
-    let (bytes, jar) = fetch_with_jar(qr_url, Duration::from_secs(20), "Go-http-client/1.1", cookies)?;
+    let (bytes, jar) = fetch_with_jar(
+        qr_url,
+        Duration::from_secs(20),
+        "Go-http-client/1.1",
+        cookies,
+    )?;
     let looks_like_image = bytes.starts_with(b"\x89PNG")
         || bytes.starts_with(&[0xff, 0xd8])
         || bytes.starts_with(b"GIF8");
@@ -294,10 +300,7 @@ pub fn image(qr_url: &str) -> Result<Vec<u8>> {
 
 /// Polls the scan state once, carrying and updating the session cookie jar.
 /// The endpoint may block for up to ~25 seconds.
-pub fn poll_with_cookies(
-    session: &LoginSession,
-    cookies: &mut Vec<Cookie>,
-) -> Result<LoginStatus> {
+pub fn poll_with_cookies(session: &LoginSession, cookies: &mut Vec<Cookie>) -> Result<LoginStatus> {
     let url = format!(
         "{QR_LONG_POLL_URL}?_={}&uuid={}",
         now_millis(),

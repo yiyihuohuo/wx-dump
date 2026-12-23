@@ -288,12 +288,9 @@ pub(crate) fn exchange(
     session: &LoginSession,
 ) -> Result<Credentials> {
     match channel {
-        Channel::Appstore => crate::ual::exchange_code(
-            code,
-            &session.state,
-            &session.identity,
-            &session.cookies,
-        ),
+        Channel::Appstore => {
+            crate::ual::exchange_code(code, &session.state, &session.identity, &session.cookies)
+        }
         Channel::GameAssist => gameassist::exchange(code, session),
         Channel::Pcmgr => pcmgr::exchange(code, session),
         Channel::Qbbrowser => qbbrowser::exchange(code, session),

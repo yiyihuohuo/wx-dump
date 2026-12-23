@@ -58,8 +58,15 @@ pub(crate) fn exchange(code: &str, session: &LoginSession) -> Result<Credentials
         session.client_guid.trim()
     };
     let qimei36 = session.identity.qimei36.trim();
-    let mut credentials =
-        exchange_at_with_cookies(BASE_URL, code, &session.state, guid, qimei36, agent, &session.cookies)?;
+    let mut credentials = exchange_at_with_cookies(
+        BASE_URL,
+        code,
+        &session.state,
+        guid,
+        qimei36,
+        agent,
+        &session.cookies,
+    )?;
     credentials.device_guid = guid.to_owned();
     credentials.device_qimei36 = qimei36.to_owned();
     Ok(credentials)
@@ -287,8 +294,9 @@ fn fetch_user_info_at(base: &str, credentials: &Credentials) -> Result<Profile> 
         .set("Ual-Access-Timestamp", &timestamp)
         .call()
         .map_err(map_http_failure("the GameAssist profile request"))?;
-    let value: Value = serde_json::from_reader(response.into_reader())
-        .map_err(|err| Error::Protocol(format!("the GameAssist profile answer is malformed: {err}")))?;
+    let value: Value = serde_json::from_reader(response.into_reader()).map_err(|err| {
+        Error::Protocol(format!("the GameAssist profile answer is malformed: {err}"))
+    })?;
     if business_rejection(&value) {
         return Err(Error::Upstream(
             "the GameAssist profile request was refused".to_owned(),
@@ -434,7 +442,10 @@ fn refresh_at(base: &str, credentials: &mut Credentials) -> Result<()> {
             *credentials = refreshed;
             Ok(())
         }
-        Err(RefreshFailure::Rejected { code: -109, message }) => {
+        Err(RefreshFailure::Rejected {
+            code: -109,
+            message,
+        }) => {
             let original = credentials.clone();
             match request_credentials_at(base, PATH_CHECK, &original) {
                 Ok(mut checked) => {
@@ -450,8 +461,10 @@ fn refresh_at(base: &str, credentials: &mut Credentials) -> Result<()> {
                     Ok(())
                 }
                 Err(check_err) => {
-                    let refresh_err =
-                        RefreshFailure::Rejected { code: -109, message };
+                    let refresh_err = RefreshFailure::Rejected {
+                        code: -109,
+                        message,
+                    };
                     Err(Error::Upstream(format!(
                         "{}; check login: {}",
                         refresh_err.describe(),
@@ -518,10 +531,7 @@ fn request_credentials_at(
         return Err(RefreshFailure::Rejected {
             code,
             message: redact_credentials(
-                &value
-                    .get("msg")
-                    .map(display_value)
-                    .unwrap_or_default(),
+                &value.get("msg").map(display_value).unwrap_or_default(),
                 credentials,
             ),
         });
@@ -538,9 +548,7 @@ fn request_credentials_at(
         )));
     }
     let info_login_type = text(info, &["login_type", "loginType"]);
-    if !info_login_type.is_empty()
-        && info_login_type.to_ascii_uppercase() != expected_login_type
-    {
+    if !info_login_type.is_empty() && info_login_type.to_ascii_uppercase() != expected_login_type {
         return Err(RefreshFailure::Other(Error::Protocol(
             "credential response login type mismatch".to_owned(),
         )));
@@ -585,9 +593,7 @@ fn syzs_user_info_present(info: &Value) -> bool {
 
 fn parse_code(value: &Value) -> Option<i64> {
     match value.get("code")? {
-        Value::Number(number) => number
-            .as_i64()
-            .filter(|code| i32::try_from(*code).is_ok()),
+        Value::Number(number) => number.as_i64().filter(|code| i32::try_from(*code).is_ok()),
         Value::String(text) => text
             .parse::<i64>()
             .ok()
@@ -635,11 +641,11 @@ fn first_i64(value: &Value, keys: &[&str]) -> i64 {
     0
 }
 
-fn map_http_failure(
-    context: &'static str,
-) -> impl FnOnce(ureq::Error) -> Error {
+fn map_http_failure(context: &'static str) -> impl FnOnce(ureq::Error) -> Error {
     move |err| match err {
-        ureq::Error::Status(status, _) => Error::Network(format!("{context} failed: HTTP {status}")),
+        ureq::Error::Status(status, _) => {
+            Error::Network(format!("{context} failed: HTTP {status}"))
+        }
         ureq::Error::Transport(transport) => Error::Network(format!(
             "{context} failed: {}",
             transport.message().unwrap_or("transport error")
@@ -778,7 +784,11 @@ fn absorb_html(credentials: &mut Credentials, body: &str) {
             for part in first.as_str().split(';') {
                 if let Some((name, value)) = part.trim().split_once('=') {
                     let before = credentials.clone();
-                    absorb(credentials, &unquote_js(name.trim()), &unquote_js(value.trim()));
+                    absorb(
+                        credentials,
+                        &unquote_js(name.trim()),
+                        &unquote_js(value.trim()),
+                    );
                     if *credentials != before {
                         picked = true;
                     }
@@ -873,9 +883,10 @@ fn parse_business_code(top: &Value) -> Result<i64> {
         Some(Value::Number(number)) => number
             .as_i64()
             .ok_or_else(|| Error::Protocol("invalid GameAssist code exchange response".to_owned())),
-        Some(Value::String(text)) => text.trim().parse::<i64>().map_err(|_| {
-            Error::Protocol("invalid GameAssist code exchange response".to_owned())
-        }),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| Error::Protocol("invalid GameAssist code exchange response".to_owned())),
         Some(_) => Err(Error::Protocol(
             "invalid GameAssist code exchange response".to_owned(),
         )),
@@ -1043,11 +1054,7 @@ mod tests {
         assert_eq!(credentials.scope, "snsapi_login,snsapi_runtime_pcsdk");
         assert_eq!(credentials.access_token, "at8");
         // The callback path cookie rides the redirect hop from the jar.
-        assert!(
-            text(&seen, 1).contains("openid=ow8"),
-            "{}",
-            text(&seen, 1)
-        );
+        assert!(text(&seen, 1).contains("openid=ow8"), "{}", text(&seen, 1));
     }
 
     #[test]
@@ -1137,15 +1144,11 @@ mod tests {
     #[test]
     fn the_callback_carries_device_cookies_and_the_official_cef_headers() {
         let body = r#"{"code":0,"userInfo":{"openId":"ow-dev","accessToken":"at-dev","refreshToken":"rt-dev","loginType":"wx","scope":"snsapi_login,snsapi_runtime_pcsdk","expiresIn":7200}}"#;
-        let (base, seen, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            body.as_bytes(),
-        )]);
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let guid = "aaaaaaaa000040008000000000000001";
         let qimei = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let credentials =
-            exchange_at(&base, "CODE", "12.34", guid, qimei, agent()).unwrap();
+        let credentials = exchange_at(&base, "CODE", "12.34", guid, qimei, agent()).unwrap();
         handle.join().unwrap();
         assert_eq!(credentials.login_type, "WX");
         assert_eq!(credentials.device_guid, ""); // exchange() attaches it from the session
@@ -1164,39 +1167,33 @@ mod tests {
         );
         assert!(request.contains("User-Agent: "), "{request}");
         assert!(request.contains("SYZSAppClient/6.10.7110.578"), "{request}");
-        assert!(request.contains("Accept-Language: zh-CN,zh;q=0.9"), "{request}");
-        assert!(request.contains("Referer: https://open.weixin.qq.com/"), "{request}");
+        assert!(
+            request.contains("Accept-Language: zh-CN,zh;q=0.9"),
+            "{request}"
+        );
+        assert!(
+            request.contains("Referer: https://open.weixin.qq.com/"),
+            "{request}"
+        );
     }
 
     #[test]
     fn a_missing_scope_is_allowed_but_a_short_scope_is_refused_and_past_expiry_is_kept() {
         let body = r#"{"code":0,"userInfo":{"openId":"ow-p","accessToken":"at-p","refreshToken":"rt-p","scope":"snsapi_login","expireTime":100}}"#;
-        let (base, _, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            body.as_bytes(),
-        )]);
+        let (base, _, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let error = exchange_at(&base, "CODE", "12.34", "", "", agent()).unwrap_err();
         handle.join().unwrap();
         assert!(error.to_string().contains("scope"), "{error}");
 
         let body = r#"{"code":0,"userInfo":{"openId":"ow-past","accessToken":"at-past","refreshToken":"rt-past","scope":"snsapi_login,snsapi_runtime_pcsdk","expireTime":100}}"#;
-        let (base, _, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            body.as_bytes(),
-        )]);
+        let (base, _, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let credentials = exchange_at(&base, "CODE", "12.34", "", "", agent()).unwrap();
         handle.join().unwrap();
         assert_eq!(credentials.expires_at, 100);
 
         // Without any lifetime the callback gets the two-hour fallback schedule.
         let body = r#"{"code":0,"userInfo":{"openId":"ow-fb","accessToken":"at-fb","refreshToken":"rt-fb","scope":"snsapi_login,snsapi_runtime_pcsdk"}}"#;
-        let (base, _, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            body.as_bytes(),
-        )]);
+        let (base, _, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let before = crate::store::now();
         let credentials = exchange_at(&base, "CODE", "12.34", "", "", agent()).unwrap();
         handle.join().unwrap();
@@ -1267,11 +1264,8 @@ mod tests {
     #[test]
     fn refresh_uses_the_syzs_route_key_and_normalizes_login_type() {
         let reply = r#"{"code":0,"msg":"RC_SUCCESS","userInfo":{"openId":"o-ga","accessToken":"1_new","refreshToken":"1_newr","loginType":"WX","expiresIn":7200}}"#;
-        let (base, seen, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            reply.as_bytes(),
-        )]);
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", reply.as_bytes())]);
         let mut credentials = refresh_credentials();
         let before = crate::store::now();
         refresh_at(&base, &mut credentials).unwrap();
@@ -1282,7 +1276,10 @@ mod tests {
         assert_eq!(credentials.expires_in, 7200);
         assert!(credentials.expires_at >= before + 7200);
         let request = text(&seen, 0);
-        assert!(request.starts_with("POST /v3/syzs_refresh_token HTTP/1.1"), "{request}");
+        assert!(
+            request.starts_with("POST /v3/syzs_refresh_token HTTP/1.1"),
+            "{request}"
+        );
         assert_eq!(header_value(&request, "Ual-Access-Businessid"), "syzslogin");
         let sent: serde_json::Value =
             serde_json::from_slice(&crate::channel::testing::body(&seen, 0)).unwrap();
@@ -1300,11 +1297,7 @@ mod tests {
     #[test]
     fn refresh_real_shape_keeps_tokens_and_moves_expiry_from_the_string_lifetime() {
         let reply = r#"{"code":0,"msg":"RC_SUCCESS","userInfo":{"uid":"0","loginType":"WX","openId":"","accessToken":"1_ga","refreshToken":"1_gar","expiresIn":"3600"},"extInfo":null}"#;
-        let (base, _, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            reply.as_bytes(),
-        )]);
+        let (base, _, handle) = serve(vec![answer("200 OK", "application/json", reply.as_bytes())]);
         let mut credentials = refresh_credentials();
         let before = crate::store::now();
         refresh_at(&base, &mut credentials).unwrap();
@@ -1323,11 +1316,8 @@ mod tests {
             r#"{"code":0,"msg":"","userInfo":{"foo":"bar"}}"#,
             r#"{"code":0,"msg":""}"#,
         ] {
-            let (base, _, handle) = serve(vec![answer(
-                "200 OK",
-                "application/json",
-                reply.as_bytes(),
-            )]);
+            let (base, _, handle) =
+                serve(vec![answer("200 OK", "application/json", reply.as_bytes())]);
             let mut credentials = refresh_credentials();
             assert!(
                 refresh_at(&base, &mut credentials).is_err(),
@@ -1357,13 +1347,12 @@ mod tests {
         assert_eq!(credentials.refreshed_at, 123);
         assert_eq!(credentials.access_token, "1_ga");
         assert_eq!(credentials.refresh_token, "1_gar");
-        assert!(
-            text(&seen, 0).starts_with("POST /v3/syzs_refresh_token HTTP/1.1")
+        assert!(text(&seen, 0).starts_with("POST /v3/syzs_refresh_token HTTP/1.1"));
+        assert!(text(&seen, 1).starts_with("POST /v3/syzs_check_login HTTP/1.1"));
+        assert_eq!(
+            header_value(&text(&seen, 1), "Ual-Access-Businessid"),
+            "syzslogin"
         );
-        assert!(
-            text(&seen, 1).starts_with("POST /v3/syzs_check_login HTTP/1.1")
-        );
-        assert_eq!(header_value(&text(&seen, 1), "Ual-Access-Businessid"), "syzslogin");
     }
 
     #[test]
@@ -1401,20 +1390,23 @@ mod tests {
 
     #[test]
     fn gameassist_profile_uses_syzs_endpoint_and_falls_back_locally() {
-        let reply = r#"{"code":0,"nick_name":"远程昵称","headimgurl":"https://example.invalid/a.png"}"#;
-        let (base, seen, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            reply.as_bytes(),
-        )]);
+        let reply =
+            r#"{"code":0,"nick_name":"远程昵称","headimgurl":"https://example.invalid/a.png"}"#;
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", reply.as_bytes())]);
         let mut credentials = refresh_credentials();
-        credentials.extra.insert("nickname".to_owned(), "本地昵称".to_owned());
+        credentials
+            .extra
+            .insert("nickname".to_owned(), "本地昵称".to_owned());
         let profile = fetch_user_info_at(&base, &credentials).unwrap();
         handle.join().unwrap();
         assert_eq!(profile.nick_name, "远程昵称");
         assert_eq!(profile.avatar, "https://example.invalid/a.png");
         let request = text(&seen, 0);
-        assert!(request.starts_with("GET /v3/get_user_info HTTP/1.1"), "{request}");
+        assert!(
+            request.starts_with("GET /v3/get_user_info HTTP/1.1"),
+            "{request}"
+        );
         assert_eq!(header_value(&request, "Ual-Access-Businessid"), "syzslogin");
         assert_eq!(header_value(&request, "Ual-Access-Login-Type"), "2");
         let wanted = expected_signature(
@@ -1426,11 +1418,7 @@ mod tests {
         assert_eq!(header_value(&request, "Ual-Access-Signature"), wanted);
 
         let reply = r#"{"code":-109,"msg":"RC_PARAMS_INVALID"}"#;
-        let (base, _, handle) = serve(vec![answer(
-            "200 OK",
-            "application/json",
-            reply.as_bytes(),
-        )]);
+        let (base, _, handle) = serve(vec![answer("200 OK", "application/json", reply.as_bytes())]);
         let mut fallback = refresh_credentials();
         fallback
             .extra
@@ -1443,7 +1431,8 @@ mod tests {
     #[test]
     fn the_exchange_carries_the_session_cookie_jar() {
         let body = r#"{"code":0,"userInfo":{"openId":"ow-jar","accessToken":"at-jar","refreshToken":"rt-jar","scope":"snsapi_login,snsapi_runtime_pcsdk"}}"#;
-        let (base, seen, handle) = serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
+        let (base, seen, handle) =
+            serve(vec![answer("200 OK", "application/json", body.as_bytes())]);
         let guid = "aaaaaaaa000040008000000000000001";
         let qimei = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let mut jar = Vec::new();

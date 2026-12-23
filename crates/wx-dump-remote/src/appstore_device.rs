@@ -907,7 +907,9 @@ fn read_ws_head_until<S: Read + ?Sized>(
     let mut byte = [0u8; 1];
     loop {
         if stop.load(Ordering::SeqCst) {
-            return Err(Error::Network("the subscribe connection was stopped".to_owned()));
+            return Err(Error::Network(
+                "the subscribe connection was stopped".to_owned(),
+            ));
         }
         match stream.read(&mut byte) {
             Ok(0) => {
@@ -1135,7 +1137,10 @@ mod tests {
             real_appstore_qimei36(),
             "40c13e04ccc4ffd286e095a9300015718618"
         );
-        std::env::set_var("YYB_APPSTORE_QIMEI36", "  ABCDEF0123456789ABCDEF0123456789ABCD  ");
+        std::env::set_var(
+            "YYB_APPSTORE_QIMEI36",
+            "  ABCDEF0123456789ABCDEF0123456789ABCD  ",
+        );
         assert_eq!(
             real_appstore_qimei36(),
             "abcdef0123456789abcdef0123456789abcd"
@@ -1246,9 +1251,8 @@ mod tests {
         assert_eq!(device.qimei36, seen[1].1);
         assert_eq!(device.qimei36.len(), 36);
 
-        let mut always_fail = |_: &str, _: &str, _: &DialOptions| {
-            Err(Error::Network("refused".to_owned()))
-        };
+        let mut always_fail =
+            |_: &str, _: &str, _: &DialOptions| Err(Error::Network("refused".to_owned()));
         assert!(resolve_device_with(None, true, &opts, false, &mut always_fail).is_err());
 
         let mut no_calls = |_: &str, _: &str, _: &DialOptions| -> Result<()> {

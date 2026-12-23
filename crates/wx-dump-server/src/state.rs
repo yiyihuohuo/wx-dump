@@ -35,12 +35,20 @@ pub struct AppState {
     pub started_at: i64,
     /// Pending login sessions, keyed by the token handed to the client.
     pub logins: Arc<Mutex<HashMap<String, LoginSession>>>,
+    pub launch_leases: Arc<Mutex<HashMap<String, LaunchLease>>>,
     /// Last Mini Program listing, reused for a few seconds.
     pub programs_cache: Arc<Mutex<ProgramsCache>>,
 }
 
-/// A login attempt that is currently being polled by a client.
+/// A short-lived, one-time launch lease bound to the selected account.
 #[derive(Debug, Clone)]
+pub struct LaunchLease {
+    pub identity: String,
+    pub selection_revision: String,
+    pub expires_at: i64,
+}
+
+/// A login attempt that is currently being polled by a client.
 pub struct LoginSession {
     /// Account identifier being bound.
     /// Unix timestamp of creation.
@@ -64,6 +72,7 @@ impl AppState {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0),
             logins: Arc::new(Mutex::new(HashMap::new())),
+            launch_leases: Arc::new(Mutex::new(HashMap::new())),
             programs_cache: Arc::new(Mutex::new(ProgramsCache::default())),
         };
         state

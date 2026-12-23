@@ -318,11 +318,7 @@ fn request_parts(url: &str) -> Option<(String, String, String)> {
         .split(|ch| ch == '?' || ch == '#')
         .next()
         .unwrap_or("");
-    let path = if path_part.is_empty() {
-        "/"
-    } else {
-        path_part
-    };
+    let path = if path_part.is_empty() { "/" } else { path_part };
     Some((scheme, host, path.to_owned()))
 }
 
@@ -346,7 +342,10 @@ fn is_ip(host: &str) -> bool {
             !part.is_empty()
                 && part.len() <= 3
                 && part.bytes().all(|byte| byte.is_ascii_digit())
-                && part.parse::<u16>().map(|value| value <= 255).unwrap_or(false)
+                && part
+                    .parse::<u16>()
+                    .map(|value| value <= 255)
+                    .unwrap_or(false)
         })
 }
 
@@ -492,9 +491,7 @@ fn path_match(request_path: &str, cookie_path: &str) -> bool {
 }
 
 fn should_send(cookie: &Cookie, https: bool, host: &str, path: &str) -> bool {
-    domain_match(cookie, host)
-        && path_match(path, &cookie.path)
-        && (https || !cookie.secure)
+    domain_match(cookie, host) && path_match(path, &cookie.path) && (https || !cookie.secure)
 }
 
 /// Mirrors `Jar.Cookies`: cookies visible to `url`, ordered by Path
@@ -592,11 +589,7 @@ pub fn resolve_url(base: &str, location: &str) -> String {
         .split(|ch| ch == '?' || ch == '#')
         .next()
         .unwrap_or("");
-    let base_path = if base_path.is_empty() {
-        "/"
-    } else {
-        base_path
-    };
+    let base_path = if base_path.is_empty() { "/" } else { base_path };
     if location.starts_with("http://") || location.starts_with("https://") {
         return location.to_owned();
     }
@@ -733,15 +726,20 @@ mod tests {
         );
         // The host-only cookie is only visible to the host that set it, and
         // the domain cookie rides the .qq.com suffix.
-        assert!(cookies_for(&jar, "https://long.open.weixin.qq.com/connect/l/qrconnect")
-            .iter()
-            .all(|(name, _)| name != "uuid"));
+        assert!(
+            cookies_for(&jar, "https://long.open.weixin.qq.com/connect/l/qrconnect")
+                .iter()
+                .all(|(name, _)| name != "uuid")
+        );
         assert_eq!(
             cookies_for(&jar, "https://yybadaccess.3g.qq.com/syzslogin/syzs_oauth"),
             vec![("openid".to_owned(), "OW".to_owned())]
         );
         assert_eq!(
-            cookies_for(&jar, "https://imgcache.qq.com/syzs/syzsweb/login_result.html"),
+            cookies_for(
+                &jar,
+                "https://imgcache.qq.com/syzs/syzsweb/login_result.html"
+            ),
             vec![("openid".to_owned(), "OW".to_owned())]
         );
     }
@@ -788,7 +786,10 @@ mod tests {
         );
         assert_eq!(jar.len(), 1);
         assert_eq!(
-            cookies_for(&jar, "https://imgcache.qq.com/syzs/syzsweb/login_result.html"),
+            cookies_for(
+                &jar,
+                "https://imgcache.qq.com/syzs/syzsweb/login_result.html"
+            ),
             vec![(
                 "scope".to_owned(),
                 "snsapi_login%2Csnsapi_runtime_pcsdk".to_owned()

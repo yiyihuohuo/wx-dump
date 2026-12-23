@@ -836,6 +836,11 @@ fn remote_routes() -> Router<AppState> {
     Router::new()
         .route("/ilink/status", get(ilink_status))
         .route("/ilink/account/launch-context", get(ilink_launch_context))
+        .route("/ilink/account/launch-lease", get(ilink_launch_lease))
+        .route(
+            "/ilink/account/launch-lease/redeem",
+            post(ilink_redeem_launch_lease),
+        )
         .route("/ilink/channels", get(ilink_channels))
         .route("/ilink/accounts", get(ilink_accounts))
         .route("/ilink/account", delete(ilink_account_delete))
@@ -868,6 +873,149 @@ mod remote_impl {
         Remote::open()
     }
 
+    /// A one-time launch lease is redeemed to obtain the selected account's
+    /// short-lived launch context. The token is bound to the selection revision
+    /// and consumed on first use.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct RedeemLeaseBody {
+        token: String,
+    }
+
+    const LEASE_TTL_SECONDS: i64 = 30;
+
+    fn lease_token() -> String {
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Prunes expired leases while holding the lock, returning the count kept.
+    fn prune_leases(leases: &mut std::collections::HashMap<String, crate::state::LaunchLease>) {
+        let current = now();
+        leases.retain(|_, lease| lease.expires_at >= current);
+    }
+
+    /// Inserts a fresh lease into the state, pruning expired entries first.
+    fn store_lease(state: &AppState, identity: &str, revision: &str, expires_at: i64) -> String {
+        let token = lease_token();
+        let mut leases = state.launch_leases.lock().unwrap();
+        prune_leases(&mut leases);
+        leases.insert(
+            token.clone(),
+            crate::state::LaunchLease {
+                identity: identity.to_owned(),
+                selection_revision: revision.to_owned(),
+                expires_at,
+            },
+        );
+        token
+    }
+
+    /// Removes and validates a one-time lease. A missing, consumed or expired
+    /// lease returns `None`; the caller answers with `410 Gone`.
+    fn take_lease(state: &AppState, token: &str) -> Option<crate::state::LaunchLease> {
+        let mut leases = state.launch_leases.lock().ok()?;
+        prune_leases(&mut leases);
+        leases.remove(token.trim())
+    }
+
+    /// Builds the short-lived launch context for a redeemed lease, rejecting
+    /// any selection change since the lease was issued.
+    fn lease_launch_context(
+        account: &wx_dump_remote::Account,
+        revision: &str,
+        lease: &crate::state::LaunchLease,
+    ) -> Result<Value, wx_dump_remote::Error> {
+        if revision != lease.selection_revision || account.effective_identity() != lease.identity {
+            return Err(wx_dump_remote::Error::Protocol(
+                "launch lease selection changed".to_owned(),
+            ));
+        }
+        let session = account.session.clone().ok_or_else(|| {
+            wx_dump_remote::Error::SessionExpired("selected account has no session".to_owned())
+        })?;
+        Ok(json!({
+            "identity": account.effective_identity(),
+            "provider": account.provider.id(),
+            "selectionRevision": revision,
+            "expiresAt": session.credentials.as_ref().map(|c| c.expires_at).unwrap_or(0),
+            "account": {
+                "nickName": account.nick_name,
+                "avatar": account.avatar,
+                "openid": account.openid,
+                "identity": account.identity,
+                "provider": account.provider.id(),
+                "device": account.device,
+                "session": session,
+            }
+        }))
+    }
+
+    /// Issues a short-lived, one-time launch lease for the current selected account.
+    pub(super) async fn launch_lease(State(state): State<AppState>) -> Response {
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            let (account, _, revision) = remote.store().versioned_snapshot()?;
+            let account = account.ok_or_else(|| {
+                wx_dump_remote::Error::NotLoggedIn("no selected account".to_owned())
+            })?;
+            if account.state != wx_dump_remote::AccountState::Online || account.session.is_none() {
+                return Err(wx_dump_remote::Error::SessionExpired(
+                    "selected account is not online".to_owned(),
+                ));
+            }
+            let identity = account.effective_identity().to_owned();
+            let provider = account.provider.id();
+            let expires_at = now() + LEASE_TTL_SECONDS;
+            let token = store_lease(&state, &identity, &revision, expires_at);
+            Ok(json!({
+                "lease": token,
+                "identity": identity,
+                "provider": provider,
+                "selectionRevision": revision,
+                "expiresAt": expires_at,
+            }))
+        })
+        .await
+        {
+            Ok(Ok(data)) => success("ilink launch lease", data),
+            Ok(Err(err)) => remote_failure("ilink launch lease", &err),
+            Err(err) => internal_error("ilink launch lease", &err.to_string()),
+        }
+    }
+
+    /// Redeems a launch lease once, returning the launch context only when the
+    /// selected account and its selection revision still match the lease.
+    pub(super) async fn redeem_launch_lease(
+        State(state): State<AppState>,
+        Json(body): Json<RedeemLeaseBody>,
+    ) -> Response {
+        let Some(lease) = take_lease(&state, &body.token) else {
+            return failure(
+                "ilink launch lease redeem",
+                "invalid_lease",
+                "lease is missing or already consumed",
+                None,
+                StatusCode::GONE,
+            );
+        };
+        match tokio::task::spawn_blocking(move || {
+            let remote = client()?;
+            let (account, _, revision) = remote.store().versioned_snapshot()?;
+            let account = account.ok_or_else(|| {
+                wx_dump_remote::Error::NotLoggedIn("no selected account".to_owned())
+            })?;
+            lease_launch_context(&account, &revision, &lease)
+        })
+        .await
+        {
+            Ok(Ok(data)) => success("ilink launch lease redeem", data),
+            Ok(Err(err)) => remote_failure("ilink launch lease redeem", &err),
+            Err(err) => internal_error("ilink launch lease redeem", &err.to_string()),
+        }
+    }
+
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub(super) struct TransferBody {
@@ -877,13 +1025,111 @@ mod remote_impl {
         retry_on_expiry: Option<bool>,
     }
 
+    #[cfg(test)]
+    mod lease_tests {
+        use super::*;
+        use wx_dump_remote::account::AccountState;
+        use wx_dump_remote::{Account, Session};
+
+        fn fixture_account(identity: &str) -> Account {
+            let mut account = Account::default();
+            account.identity = identity.to_owned();
+            account.state = AccountState::Online;
+            account.session = Some(Session::default());
+            account
+        }
+
+        #[test]
+        fn lease_is_one_time_and_bound_to_selection_revision() {
+            let state = AppState::new(None, None).unwrap();
+            let account = fixture_account("pcmgr:42");
+            let token = store_lease(&state, "pcmgr:42", "rev-1", now() + 30);
+            assert_eq!(state.launch_leases.lock().unwrap().len(), 1);
+
+            let lease = take_lease(&state, &token).expect("first redeem succeeds");
+            assert_eq!(lease.selection_revision, "rev-1");
+            assert_eq!(lease.identity, "pcmgr:42");
+            assert!(
+                take_lease(&state, &token).is_none(),
+                "second redeem is rejected"
+            );
+            assert!(state.launch_leases.lock().unwrap().is_empty());
+
+            let context = lease_launch_context(&account, "rev-1", &lease).unwrap();
+            assert_eq!(context["identity"], json!("pcmgr:42"));
+            assert_eq!(context["selectionRevision"], json!("rev-1"));
+            assert!(context["account"]["session"].is_object());
+        }
+
+        #[test]
+        fn lease_rejects_selection_change_and_missing_session() {
+            let state = AppState::new(None, None).unwrap();
+            let token = store_lease(&state, "pcmgr:42", "rev-1", now() + 30);
+            let lease = take_lease(&state, &token).unwrap();
+            let account = fixture_account("pcmgr:42");
+            assert!(
+                lease_launch_context(&account, "rev-2", &lease).is_err(),
+                "revision changed"
+            );
+            let other = fixture_account("pcmgr:99");
+            assert!(
+                lease_launch_context(&other, "rev-1", &lease).is_err(),
+                "identity changed"
+            );
+            let mut no_session = fixture_account("pcmgr:42");
+            no_session.session = None;
+            assert!(
+                lease_launch_context(&no_session, "rev-1", &lease).is_err(),
+                "no session"
+            );
+        }
+
+        #[test]
+        fn expired_leases_are_pruned() {
+            let state = AppState::new(None, None).unwrap();
+            let fresh = store_lease(&state, "pcmgr:42", "rev-1", now() + 30);
+            let stale = store_lease(&state, "pcmgr:42", "rev-1", now() - 1);
+            assert!(
+                take_lease(&state, &stale).is_none(),
+                "expired lease is gone"
+            );
+            assert!(
+                take_lease(&state, &fresh).is_some(),
+                "fresh lease survives pruning"
+            );
+        }
+
+        #[test]
+        fn lease_tokens_are_unique() {
+            let state = AppState::new(None, None).unwrap();
+            let a = store_lease(&state, "pcmgr:42", "rev-1", now() + 30);
+            let b = store_lease(&state, "pcmgr:42", "rev-1", now() + 30);
+            assert_ne!(a, b);
+            assert_eq!(a.len(), 64);
+        }
+    }
+
     pub(super) async fn transfer(Json(body): Json<TransferBody>) -> Response {
         if body.appid.trim().is_empty() || body.cgi_path.trim().is_empty() {
-            return failure("ilink transfer", "invalid_argument", "appid and cgiPath are required", None, StatusCode::BAD_REQUEST);
+            return failure(
+                "ilink transfer",
+                "invalid_argument",
+                "appid and cgiPath are required",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
         }
         let request = match base64::engine::general_purpose::STANDARD.decode(body.request.trim()) {
             Ok(value) => value,
-            Err(err) => return failure("ilink transfer", "invalid_argument", &format!("request is not valid base64: {err}"), None, StatusCode::BAD_REQUEST),
+            Err(err) => {
+                return failure(
+                    "ilink transfer",
+                    "invalid_argument",
+                    &format!("request is not valid base64: {err}"),
+                    None,
+                    StatusCode::BAD_REQUEST,
+                )
+            }
         };
         let appid = body.appid;
         let cgi_path = body.cgi_path;
@@ -892,19 +1138,34 @@ mod remote_impl {
             let remote = client()?;
             let execute = |remote: &Remote| {
                 let account = remote.resolve_account()?;
-                let session = account.session.as_ref().ok_or_else(|| wx_dump_remote::Error::SessionExpired("selected account has no session".to_owned()))?;
+                let session = account.session.as_ref().ok_or_else(|| {
+                    wx_dump_remote::Error::SessionExpired(
+                        "selected account has no session".to_owned(),
+                    )
+                })?;
                 wx_dump_remote::Wxa::new(session).transfer_raw(&appid, &cgi_path, &request)
             };
             match execute(&remote) {
                 Ok(raw) => Ok(raw),
-                Err(first) if retry && matches!(first, wx_dump_remote::Error::SessionExpired(_)) => {
+                Err(first)
+                    if retry && matches!(first, wx_dump_remote::Error::SessionExpired(_)) =>
+                {
                     remote.keepalive_current()?;
-                    execute(&remote).map_err(|second| wx_dump_remote::Error::Protocol(format!("transfer failed after keepalive: {first}; {second}")))
+                    execute(&remote).map_err(|second| {
+                        wx_dump_remote::Error::Protocol(format!(
+                            "transfer failed after keepalive: {first}; {second}"
+                        ))
+                    })
                 }
                 Err(err) => Err(err),
             }
-        }).await {
-            Ok(Ok(raw)) => success("ilink transfer", json!({ "response": base64::engine::general_purpose::STANDARD.encode(raw) })),
+        })
+        .await
+        {
+            Ok(Ok(raw)) => success(
+                "ilink transfer",
+                json!({ "response": base64::engine::general_purpose::STANDARD.encode(raw) }),
+            ),
             Ok(Err(err)) => remote_failure("ilink transfer", &err),
             Err(err) => internal_error("ilink transfer", &err.to_string()),
         }
@@ -1831,8 +2092,10 @@ use remote_impl::{
     account_keepalive as ilink_account_keepalive, account_select as ilink_account_select,
     accounts as ilink_accounts, channels as ilink_channels, download as ilink_download,
     icon as ilink_icon, info as ilink_info, launch_context as ilink_launch_context,
-    login_check as ilink_login_check, login_qr as ilink_login_qr, qr_svg as ilink_qr_svg,
-    recent as ilink_recent, status as ilink_status, transfer as ilink_transfer,
+    launch_lease as ilink_launch_lease, login_check as ilink_login_check,
+    login_qr as ilink_login_qr, qr_svg as ilink_qr_svg, recent as ilink_recent,
+    redeem_launch_lease as ilink_redeem_launch_lease, status as ilink_status,
+    transfer as ilink_transfer,
 };
 
 #[cfg(test)]
@@ -2335,6 +2598,22 @@ mod tests {
             1,
             "exactly one channel is the default"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "remote")]
+    async fn redeeming_an_unknown_launch_lease_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, value, _) = call(
+            app(dir.path()),
+            post_json(
+                "/api/ilink/account/launch-lease/redeem",
+                json!({ "token": "missing" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{value}");
+        assert_eq!(value["error"]["code"], json!("invalid_lease"));
     }
 
     #[tokio::test]

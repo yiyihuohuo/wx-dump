@@ -93,10 +93,7 @@ mod tests {
         assert_eq!(a.qimei36.len(), 36);
         assert_eq!(b.qimei36.len(), 36);
         assert!(a.qimei36.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(
-            calls.borrow().as_slice(),
-            &[a.guid.clone(), b.guid.clone()]
-        );
+        assert_eq!(calls.borrow().as_slice(), &[a.guid.clone(), b.guid.clone()]);
 
         let bound = ClientIdentity {
             guid: "AAAAAAAA000040008000000000000001".to_owned(),
@@ -108,7 +105,10 @@ mod tests {
         assert_eq!(calls.borrow().last().unwrap(), &reused.guid);
 
         let before = calls.borrow().len();
-        let offline = resolve_device_with(None, true, &opts, true, &mut |_: &str, _: &str, _: &DialOptions| -> Result<()> {
+        let offline = resolve_device_with(None, true, &opts, true, &mut |_: &str,
+                                                                         _: &str,
+                                                                         _: &DialOptions|
+         -> Result<()> {
             panic!("offline resolution must not register")
         })
         .unwrap();

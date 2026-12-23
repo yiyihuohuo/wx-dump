@@ -22,10 +22,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::appstore_device::{
-    is_read_timeout, normalize_guid, normalize_qimei36, ping_payload,
-    register_payload, subscribe_path, ws_handshake, ws_read_frame_io, ws_send_control,
-    ws_send_text, DialOptions, ReadWrite, WsFrame, HANDSHAKE_TIMEOUT, SUBSCRIBE_HOST,
-    SUBSCRIBE_READ_TICK,
+    is_read_timeout, normalize_guid, normalize_qimei36, ping_payload, register_payload,
+    subscribe_path, ws_handshake, ws_read_frame_io, ws_send_control, ws_send_text, DialOptions,
+    ReadWrite, WsFrame, HANDSHAKE_TIMEOUT, SUBSCRIBE_HOST, SUBSCRIBE_READ_TICK,
 };
 use crate::error::{Error, Result};
 
@@ -469,8 +468,7 @@ impl Subscription {
                 if let Ok(mut state) = self.state.lock() {
                     state.interval = interval;
                     if state.connected && state.last_ping_at > 0 {
-                        state.next_ping_at =
-                            state.last_ping_at + interval.as_secs() as i64;
+                        state.next_ping_at = state.last_ping_at + interval.as_secs() as i64;
                     }
                 }
             }
@@ -506,11 +504,7 @@ impl Subscription {
         }
     }
 
-    fn register_connection(
-        &self,
-        stream: &mut dyn ReadWrite,
-        timeout: Duration,
-    ) -> Result<()> {
+    fn register_connection(&self, stream: &mut dyn ReadWrite, timeout: Duration) -> Result<()> {
         let payload = register_payload(&self.guid, &self.qimei);
         ws_send_text(stream, &payload)?;
         let mut deadline = Instant::now() + timeout;
@@ -523,7 +517,9 @@ impl Subscription {
         }
         loop {
             if self.stop.load(Ordering::SeqCst) {
-                return Err(Error::Network("the subscribe connection was stopped".to_owned()));
+                return Err(Error::Network(
+                    "the subscribe connection was stopped".to_owned(),
+                ));
             }
             match ws_read_frame_io(stream) {
                 Ok(WsFrame::Text(payload)) => {
@@ -591,7 +587,9 @@ impl Subscription {
         let deadline = Instant::now() + pong_timeout;
         loop {
             if self.stop.load(Ordering::SeqCst) {
-                return Err(Error::Network("the subscribe connection was stopped".to_owned()));
+                return Err(Error::Network(
+                    "the subscribe connection was stopped".to_owned(),
+                ));
             }
             match ws_read_frame_io(stream) {
                 Ok(WsFrame::Pong(_)) => {
@@ -657,8 +655,7 @@ impl Registry {
         let (sub, created) = self.acquire(&key, channel, guid, qimei, opts, opener);
         match sub.wait_ready(
             // The wait timeout is the dial timeout carried on the options.
-            sub.opts
-                .timeout,
+            sub.opts.timeout,
         ) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -817,10 +814,7 @@ pub(crate) fn stop_all_device_subscriptions() {
 }
 
 /// Reports heartbeat metadata for one product and guid.
-pub(crate) fn lookup_device_subscription(
-    product: &str,
-    guid: &str,
-) -> Option<SubscriptionStatus> {
+pub(crate) fn lookup_device_subscription(product: &str, guid: &str) -> Option<SubscriptionStatus> {
     let channel = subscribe_channel_for_product(product)?;
     let (fallback_interval, _) = timing();
     let Ok(guid) = normalize_guid(guid) else {
@@ -933,8 +927,8 @@ mod tests {
                 (name.eq_ignore_ascii_case("sec-websocket-key")).then(|| value.trim().to_owned())
             })
             .unwrap();
-        let accept = base64::engine::general_purpose::STANDARD
-            .encode(crate::appstore_device::sha1_sum(
+        let accept =
+            base64::engine::general_purpose::STANDARD.encode(crate::appstore_device::sha1_sum(
                 format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
             ));
         let response = format!(
@@ -972,15 +966,9 @@ mod tests {
 
     #[test]
     fn env_duration_parses_go_duration_forms() {
-        assert_eq!(
-            parse_go_duration("300s"),
-            Some(Duration::from_secs(300))
-        );
+        assert_eq!(parse_go_duration("300s"), Some(Duration::from_secs(300)));
         assert_eq!(parse_go_duration("5m"), Some(Duration::from_secs(300)));
-        assert_eq!(
-            parse_go_duration("1.5s"),
-            Some(Duration::from_millis(1500))
-        );
+        assert_eq!(parse_go_duration("1.5s"), Some(Duration::from_millis(1500)));
         assert_eq!(parse_go_duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_go_duration("off"), None);
         assert_eq!(parse_go_duration("-5s"), None);
@@ -1025,10 +1013,8 @@ mod tests {
             timeout: Duration::from_secs(3),
             ..DialOptions::default()
         };
-        ensure_channel_subscription_with("pcyyb", guid, qimei, &opts, Arc::clone(&opener))
-            .unwrap();
-        ensure_channel_subscription_with("pcyyb", guid, qimei, &opts, Arc::clone(&opener))
-            .unwrap();
+        ensure_channel_subscription_with("pcyyb", guid, qimei, &opts, Arc::clone(&opener)).unwrap();
+        ensure_channel_subscription_with("pcyyb", guid, qimei, &opts, Arc::clone(&opener)).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "live connection is reused");
 
         let first = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1049,13 +1035,19 @@ mod tests {
         assert_eq!(attr["type"], 5);
         assert_eq!(attr["attr"]["env_info"]["guid"], guid);
         assert_eq!(attr["attr"]["env_info"]["qimei"], qimei);
-        assert_eq!(attr["attr"]["env_info"]["androws_version"], "5.10.7600.6722");
+        assert_eq!(
+            attr["attr"]["env_info"]["androws_version"],
+            "5.10.7600.6722"
+        );
 
         let status = lookup_device_subscription("appstore", guid).unwrap();
         assert!(status.connected);
         assert!(status.last_ping_at > 0);
         assert!(status.next_ping_at > status.last_ping_at);
-        assert_eq!(status.interval_seconds, DEFAULT_PING_INTERVAL.as_secs() as i64);
+        assert_eq!(
+            status.interval_seconds,
+            DEFAULT_PING_INTERVAL.as_secs() as i64
+        );
 
         stop_device_subscription("appstore", guid);
         let status = lookup_device_subscription("appstore", guid).unwrap();
@@ -1120,7 +1112,11 @@ mod tests {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = accept_ws(&mut stream);
             let _ = read_frame(&mut stream);
-            write_frame(&mut stream, 0x01, br#"{"Ret":-1007,"Msg":"Connection Establish Report Fail"}"#);
+            write_frame(
+                &mut stream,
+                0x01,
+                br#"{"Ret":-1007,"Msg":"Connection Establish Report Fail"}"#,
+            );
             let mut byte = [0u8; 1];
             let _ = stream.read(&mut byte);
         });
@@ -1176,16 +1172,27 @@ mod tests {
             ..DialOptions::default()
         };
         ensure_channel_subscription_with("pcyyb", guid, "", &opts, opener).unwrap();
-        assert!(lookup_device_subscription("appstore", guid).unwrap().connected);
+        assert!(
+            lookup_device_subscription("appstore", guid)
+                .unwrap()
+                .connected
+        );
         let _ = close_tx.send(());
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if !lookup_device_subscription("appstore", guid).unwrap().connected {
+            if !lookup_device_subscription("appstore", guid)
+                .unwrap()
+                .connected
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(!lookup_device_subscription("appstore", guid).unwrap().connected);
+        assert!(
+            !lookup_device_subscription("appstore", guid)
+                .unwrap()
+                .connected
+        );
         stop_device_subscription("appstore", guid);
         let _ = server.join();
     }

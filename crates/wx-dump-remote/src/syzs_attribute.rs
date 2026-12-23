@@ -63,13 +63,22 @@ pub(crate) fn syzs_attribute_payload(guid: &str, qimei: &str, timestamp: i64) ->
     ext.insert("cmd_attr", s("{\"window_status\":\"1\"}"));
 
     let mut attr: BTreeMap<&str, Value> = BTreeMap::new();
-    attr.insert("env_info", Value::Object(env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
-    attr.insert("ext_info", Value::Object(ext.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
+    attr.insert(
+        "env_info",
+        Value::Object(env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+    );
+    attr.insert(
+        "ext_info",
+        Value::Object(ext.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+    );
     attr.insert("installed_game_list", Value::Array(Vec::new()));
     attr.insert("running_game_list", Value::Array(Vec::new()));
 
     let mut top: BTreeMap<&str, Value> = BTreeMap::new();
-    top.insert("attr", Value::Object(attr.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
+    top.insert(
+        "attr",
+        Value::Object(attr.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+    );
     top.insert("guid", s(guid));
     top.insert("type", n(5));
     serde_json::to_string(&top).unwrap_or_default()
@@ -96,7 +105,10 @@ mod tests {
         assert_eq!(env["is_support_hyperv"], 0);
         assert_eq!(env["vt_state"], 0);
         assert_eq!(env["yyb_open_time"], 1797316438);
-        assert_eq!(top["attr"]["ext_info"]["cmd_attr"], "{\"window_status\":\"1\"}");
+        assert_eq!(
+            top["attr"]["ext_info"]["cmd_attr"],
+            "{\"window_status\":\"1\"}"
+        );
         assert!(top.get("openid").is_none());
     }
 }

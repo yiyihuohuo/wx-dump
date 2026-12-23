@@ -338,7 +338,10 @@ fn user_profile_at(
         .map_err(|err| Error::Protocol(format!("the profile answer is malformed: {err}")))?;
     Ok(UserProfile {
         nick_name: string_field(&value, &["nick_name"]),
-        avatar: string_field(&value, &["head_img_url", "head_url", "headimgurl", "avatar"]),
+        avatar: string_field(
+            &value,
+            &["head_img_url", "head_url", "headimgurl", "avatar"],
+        ),
         open_id: string_field(&value, &["openid", "open_id"]),
     })
 }
@@ -406,11 +409,7 @@ pub fn check_login(credentials: &mut Credentials) -> Result<()> {
     check_login_at(BASE_URL, credentials, &agent)
 }
 
-fn check_login_at(
-    base: &str,
-    credentials: &mut Credentials,
-    agent: &ureq::Agent,
-) -> Result<()> {
+fn check_login_at(base: &str, credentials: &mut Credentials, agent: &ureq::Agent) -> Result<()> {
     match request_credentials_at(base, PATH_CHECK_LOGIN, "pc_yyb", "", credentials, agent) {
         Ok(checked) => {
             *credentials = checked;
@@ -484,12 +483,11 @@ fn request_credentials_at(
         .send_string(&body)
         .map_err(map_http_failure("the renewal request"))
         .map_err(RefreshFailure::Other)?;
-    let value: Value = serde_json::from_reader(response.into_reader())
-        .map_err(|err| {
-            RefreshFailure::Other(Error::Protocol(format!(
-                "the renewal answer is malformed: {err}"
-            )))
-        })?;
+    let value: Value = serde_json::from_reader(response.into_reader()).map_err(|err| {
+        RefreshFailure::Other(Error::Protocol(format!(
+            "the renewal answer is malformed: {err}"
+        )))
+    })?;
     let Some(code) = parse_code(&value) else {
         return Err(RefreshFailure::Other(Error::Protocol(
             "credential response code must be an integer".to_owned(),
@@ -497,10 +495,7 @@ fn request_credentials_at(
     };
     if code != 0 {
         let message = redact_credentials(
-            &value
-                .get("msg")
-                .map(display_value)
-                .unwrap_or_default(),
+            &value.get("msg").map(display_value).unwrap_or_default(),
             credentials,
         );
         return Err(RefreshFailure::Rejected { code, message });
@@ -509,9 +504,11 @@ fn request_credentials_at(
         Some(Value::Object(map)) => map,
         _ => match value.get("userInfo") {
             Some(Value::Object(map)) => map,
-            _ => return Err(RefreshFailure::Other(Error::Protocol(
-                "refresh response missing access_token".to_owned(),
-            ))),
+            _ => {
+                return Err(RefreshFailure::Other(Error::Protocol(
+                    "refresh response missing access_token".to_owned(),
+                )))
+            }
         },
     };
     let info_value = Value::Object(info.clone());
@@ -522,9 +519,7 @@ fn request_credentials_at(
         )));
     }
     let login_type = string_field(&info_value, &["login_type", "loginType"]);
-    if !login_type.is_empty()
-        && !login_type.eq_ignore_ascii_case(&expected_login_type)
-    {
+    if !login_type.is_empty() && !login_type.eq_ignore_ascii_case(&expected_login_type) {
         return Err(RefreshFailure::Other(Error::Protocol(
             "credential response login type mismatch".to_owned(),
         )));
@@ -607,10 +602,7 @@ fn login_buffer_with(base: &str, credentials: &Credentials, agent: ureq::Agent) 
     };
     if code != 0 {
         let message = redact_credentials(
-            &value
-                .get("msg")
-                .map(display_value)
-                .unwrap_or_default(),
+            &value.get("msg").map(display_value).unwrap_or_default(),
             credentials,
         );
         return Err(Error::Upstream(format!(
@@ -653,9 +645,7 @@ fn string_slice_path(value: &Value, path: &[&str]) -> Vec<String> {
 
 fn parse_code(value: &Value) -> Option<i64> {
     match value.get("code")? {
-        Value::Number(number) => number
-            .as_i64()
-            .filter(|code| i32::try_from(*code).is_ok()),
+        Value::Number(number) => number.as_i64().filter(|code| i32::try_from(*code).is_ok()),
         Value::String(text) => text
             .parse::<i64>()
             .ok()
@@ -728,7 +718,9 @@ fn first_i64(value: &Value, keys: &[&str]) -> i64 {
 
 fn map_http_failure(context: &'static str) -> impl FnOnce(ureq::Error) -> Error {
     move |err| match err {
-        ureq::Error::Status(status, _) => Error::Network(format!("{context} failed: HTTP {status}")),
+        ureq::Error::Status(status, _) => {
+            Error::Network(format!("{context} failed: HTTP {status}"))
+        }
         ureq::Error::Transport(transport) => Error::Network(format!(
             "{context} failed: {}",
             transport.message().unwrap_or("transport error")
@@ -1182,7 +1174,10 @@ mod tests {
             request.starts_with("POST /pc_yyb_auth/pcyyb_refresh_token_auth HTTP/1.1"),
             "{request}"
         );
-        assert_eq!(header_value(&request, "Ual-Access-Businessid"), "pc_yyb_auth");
+        assert_eq!(
+            header_value(&request, "Ual-Access-Businessid"),
+            "pc_yyb_auth"
+        );
         assert!(!request.to_lowercase().contains("\r\ncookie:"), "{request}");
         let raw_body = request.split("\r\n\r\n").nth(1).unwrap_or("");
         assert_eq!(
@@ -1195,7 +1190,8 @@ mod tests {
             hasher.update(header_value(&request, "Ual-Access-Timestamp").as_bytes());
             hasher.update(ACCESS_KEY.as_bytes());
             hasher.update(header_value(&request, "Ual-Access-Nonce").as_bytes());
-            hasher.finalize()
+            hasher
+                .finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
@@ -1241,7 +1237,8 @@ mod tests {
             hasher.update(raw_body.as_bytes());
             hasher.update(header_value(second, "Ual-Access-Timestamp").as_bytes());
             hasher.update(header_value(second, "Ual-Access-Nonce").as_bytes());
-            hasher.finalize()
+            hasher
+                .finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
@@ -1323,7 +1320,8 @@ mod tests {
             hasher.update(header_value(&request, "Ual-Access-Timestamp").as_bytes());
             hasher.update(ACCESS_KEY.as_bytes());
             hasher.update(header_value(&request, "Ual-Access-Nonce").as_bytes());
-            hasher.finalize()
+            hasher
+                .finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
@@ -1359,15 +1357,9 @@ mod tests {
             &format!("{base}/"),
             &["uuid=QR-SESSION; Path=/".to_owned()],
         );
-        let credentials = exchange_code_with_cookies(
-            "CODE",
-            &identity.guid,
-            &identity,
-            &base,
-            agent,
-            &jar,
-        )
-        .unwrap();
+        let credentials =
+            exchange_code_with_cookies("CODE", &identity.guid, &identity, &base, agent, &jar)
+                .unwrap();
         handle.join().unwrap();
         assert_eq!(credentials.open_id, "OW");
         let request = seen.lock().unwrap()[0].to_ascii_lowercase();
