@@ -866,8 +866,8 @@ mod remote_impl {
         Remote::open()
     }
 
-    /// The one remembered account, in the shape every caller reads. 
-ull` when none.
+    /// The one remembered account, in the shape every caller reads.
+    /// The one remembered account, in the shape every caller reads. `null` when none.
     fn account_json(account: &wx_dump_remote::Account, current: bool) -> Value {
         let mut out = json!({
             "nickName": account.nick_name,
@@ -1032,11 +1032,17 @@ ull` when none.
         match tokio::task::spawn_blocking(|| {
             let remote = client()?;
             let (account, _, revision) = remote.store().versioned_snapshot()?;
-            let account = account.ok_or_else(|| wx_dump_remote::Error::NotLoggedIn("no selected account".to_owned()))?;
+            let account = account.ok_or_else(|| {
+                wx_dump_remote::Error::NotLoggedIn("no selected account".to_owned())
+            })?;
             if account.state != wx_dump_remote::AccountState::Online {
-                return Err(wx_dump_remote::Error::SessionExpired("selected account is not online".to_owned()));
+                return Err(wx_dump_remote::Error::SessionExpired(
+                    "selected account is not online".to_owned(),
+                ));
             }
-            let session = account.session.clone().ok_or_else(|| wx_dump_remote::Error::SessionExpired("selected account has no session".to_owned()))?;
+            let session = account.session.clone().ok_or_else(|| {
+                wx_dump_remote::Error::SessionExpired("selected account has no session".to_owned())
+            })?;
             Ok::<_, wx_dump_remote::Error>(json!({
                 "identity": account.effective_identity(),
                 "provider": account.provider.id(),
@@ -1052,7 +1058,9 @@ ull` when none.
                     "session": session,
                 }
             }))
-        }).await {
+        })
+        .await
+        {
             Ok(Ok(data)) => success("ilink account launch-context", data),
             Ok(Err(err)) => remote_failure("ilink account launch-context", &err),
             Err(err) => internal_error("ilink account launch-context", &err.to_string()),
@@ -1776,12 +1784,12 @@ ull` when none.
 
 #[cfg(feature = "remote")]
 use remote_impl::{
-    account_delete as ilink_account_delete, account_delete_one as ilink_account_delete_one, launch_context as ilink_launch_context,
+    account_delete as ilink_account_delete, account_delete_one as ilink_account_delete_one,
     account_keepalive as ilink_account_keepalive, account_select as ilink_account_select,
     accounts as ilink_accounts, channels as ilink_channels, download as ilink_download,
-    icon as ilink_icon, info as ilink_info, login_check as ilink_login_check,
-    login_qr as ilink_login_qr, qr_svg as ilink_qr_svg, recent as ilink_recent,
-    status as ilink_status,
+    icon as ilink_icon, info as ilink_info, launch_context as ilink_launch_context,
+    login_check as ilink_login_check, login_qr as ilink_login_qr, qr_svg as ilink_qr_svg,
+    recent as ilink_recent, status as ilink_status,
 };
 
 #[cfg(test)]
