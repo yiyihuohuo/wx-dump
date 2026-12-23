@@ -1683,15 +1683,21 @@ impl<'a> Wxa<'a> {
         };
         // In this transport the app header stays off the wire: the WPKG header carries
         // its fields, and the payload after it is the sealed body alone.
+        // The runtime-transfer WPKG envelope names the session's iLink app id
+        // (PC Manager mints `ilinkapp_0600000acbd321`), not the derived device
+        // id bytes: the service rejects a mismatched app with app_ret -2/-14.
+        let ilink_app_id = if self.session.ilink_app_id.trim().is_empty() {
+            crate::session::ILINK_APP_ID
+        } else {
+            self.session.ilink_app_id.as_str()
+        };
         let _ = &header;
-        let packet = envelope::wrap_packet_with_bytes(
+        let packet = envelope::wrap_packet(
             &sealed,
             self.session.uin,
-            &device_id,
+            ilink_app_id,
             &server_id,
             envelope::ENCRYPT_TYPE_SESSION_AES,
-            0,
-            1,
         );
 
         pace();
