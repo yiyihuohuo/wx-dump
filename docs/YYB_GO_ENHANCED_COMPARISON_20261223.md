@@ -68,3 +68,32 @@ Being able to compile Linux and Windows binaries does not prove that existing re
 - Pending login, account updates, and keepalive updates have recoverable consistency semantics.
 - Linux and Windows packages trace to the same wx-dump source commit and contain a verified manifest.
 - Package-export regression tests remain green.
+
+
+## Progress update (2026-12-23, second pass)
+
+Implemented and covered by tests in this pass:
+
+- One-time short-lived launch lease (`/api/ilink/account/launch-lease` +
+  `/redeem`), bound to selection revision and consumed on first use.
+- Per-account health contract (`GET /api/ilink/account/{identity}/health`,
+  `GET /api/ilink/accounts/health`) with expiry, last check/error, next check
+  and login requirement.
+- Structured lifecycle events (`login.created/scanned/confirmed/expired/cancelled/failed`,
+  `account.keepalive`, `account.keepalive.failed`, `account.expired`).
+- Login task inspection and cancellation (`GET/DELETE /api/ilink/login/{session}`),
+  plus scan-time rebind (`rebind` on `POST /api/ilink/login/qr`).
+- Account merge (`POST /api/ilink/account/merge`) and session checkpoint/recovery
+  (`POST /api/ilink/account/{identity}/recover`).
+- Both Linux and Windows clients now acquire account context through launch
+  leases, use status for host reuse/profile scope, and release builds emit a
+  `wx-dump.manifest.json` with source commit, target, API version and SHA-256.
+
+Still open:
+
+- Standalone Linux CLI helpers (`wmpf-launch`, `wmpf-session`) still accept an
+  explicit `-store` file mode.
+- Windows account diagnostics (`InspectDumpAccount`) still reads the mirror for
+  display purposes only.
+- Cross-file crash journaling for account records/pending logins is not yet a
+  full single-transaction store.
