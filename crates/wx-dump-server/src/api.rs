@@ -959,15 +959,7 @@ mod remote_impl {
             "provider": account.provider.id(),
             "selectionRevision": revision,
             "expiresAt": session.credentials.as_ref().map(|c| c.expires_at).unwrap_or(0),
-            "account": {
-                "nickName": account.nick_name,
-                "avatar": account.avatar,
-                "openid": account.openid,
-                "identity": account.identity,
-                "provider": account.provider.id(),
-                "device": account.device,
-                "session": session,
-            }
+            "account": account,
         }))
     }
 
@@ -1373,15 +1365,7 @@ mod remote_impl {
                 "provider": account.provider.id(),
                 "selectionRevision": revision,
                 "expiresAt": session.credentials.as_ref().map(|c| c.expires_at).unwrap_or(0),
-                "account": {
-                    "nickName": account.nick_name,
-                    "avatar": account.avatar,
-                    "openid": account.openid,
-                    "identity": account.identity,
-                    "provider": account.provider.id(),
-                    "device": account.device,
-                    "session": session,
-                }
+                "account": account,
             }))
         })
         .await
