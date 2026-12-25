@@ -299,6 +299,12 @@ fn refresh_at(url: &str, credentials: &mut Credentials) -> Result<()> {
         .ok_or_else(|| Error::Protocol("the PC Manager renewal carried no key".to_owned()))?;
     let interval = message.int(5).unwrap_or(0).min(365 * 86_400) as i64;
     let now = crate::store::now();
+    // Mirror yyb `parseRenew`: a second consecutive short interval must not
+    // rotate the key on every keepalive tick.
+    let previous = renew_interval(credentials);
+    let was_short = previous > 0 && previous < 15 * 86_400;
+    let is_short = interval > 0 && interval < 15 * 86_400;
+    let repeated_short = was_short && is_short;
     credentials.extra.insert(
         "loginkey".to_owned(),
         String::from_utf8_lossy(key).into_owned(),
@@ -309,7 +315,14 @@ fn refresh_at(url: &str, credentials: &mut Credentials) -> Result<()> {
     credentials
         .extra
         .insert("renew_interval".to_owned(), interval.to_string());
-    credentials.expires_in = renew_delay(interval);
+    if repeated_short {
+        credentials
+            .extra
+            .insert("repeated_short".to_owned(), "1".to_owned());
+    } else {
+        credentials.extra.remove("repeated_short");
+    }
+    credentials.expires_in = renew_delay_with_repeat(interval, repeated_short);
     credentials.expires_at = now + credentials.expires_in;
     credentials.refreshed_at = now;
     if !valid(credentials) {
@@ -322,7 +335,11 @@ fn refresh_at(url: &str, credentials: &mut Credentials) -> Result<()> {
 
 /// Unix second the credentials should be renewed at.
 pub(crate) fn deadline(credentials: &Credentials) -> i64 {
-    renewed_at(credentials) + renew_delay(renew_interval(credentials))
+    let repeated_short = credentials
+        .extra
+        .get("repeated_short")
+        .is_some_and(|value| value == "1");
+    renewed_at(credentials) + renew_delay_with_repeat(renew_interval(credentials), repeated_short)
 }
 
 /// Channel-scoped identity and the upstream openid.
@@ -386,11 +403,21 @@ pub(crate) fn valid(credentials: &Credentials) -> bool {
 
 /// The official half-interval policy; unknown intervals get a daily check.
 fn renew_delay(interval: i64) -> i64 {
+    renew_delay_with_repeat(interval, false)
+}
+
+/// Same policy with the `RepeatedShort` guard: a second consecutive short
+/// interval backs off to `max(300, interval/2)` instead of rotating every tick.
+fn renew_delay_with_repeat(interval: i64, repeated_short: bool) -> i64 {
     if interval <= 0 {
         return DEFAULT_RENEW_INTERVAL;
     }
     if interval < 15 * 86_400 {
-        return 60;
+        return if repeated_short {
+            300.max(interval / 2)
+        } else {
+            60
+        };
     }
     interval / 2
 }
@@ -1008,6 +1035,27 @@ mod tests {
         assert_eq!(renew_delay(3600), 60);
         assert_eq!(renew_delay(0), DEFAULT_RENEW_INTERVAL);
         assert_eq!(renew_delay(40 * 86_400), 20 * 86_400);
+    }
+
+    #[test]
+    fn repeated_short_intervals_back_off_instead_of_rotating_every_tick() {
+        assert_eq!(renew_delay_with_repeat(3600, false), 60);
+        assert_eq!(renew_delay_with_repeat(3600, true), 1800);
+        assert_eq!(renew_delay_with_repeat(300, true), 300);
+        assert_eq!(renew_delay_with_repeat(20 * 86_400, true), 10 * 86_400);
+
+        let mut credentials = Credentials::default();
+        credentials
+            .extra
+            .insert("renewed_at".to_owned(), "1000".to_owned());
+        credentials
+            .extra
+            .insert("renew_interval".to_owned(), "3600".to_owned());
+        assert_eq!(deadline(&credentials), 1060);
+        credentials
+            .extra
+            .insert("repeated_short".to_owned(), "1".to_owned());
+        assert_eq!(deadline(&credentials), 2800);
     }
 
     #[test]

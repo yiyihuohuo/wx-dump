@@ -14,6 +14,10 @@ use crate::channel::Channel;
 pub enum AccountState {
     /// The last attempt to use the session succeeded.
     Online,
+    /// Channel authorization was revoked, but the native iLink session is still
+    /// usable. The account needs a new scan for channel operations; protocol
+    /// sessions remain available until they expire.
+    SessionOnly,
     /// The session expired and must be renewed by scanning again.
     Stale,
     /// Never confirmed, or explicitly deleted.
@@ -26,6 +30,8 @@ impl AccountState {
         match (self, english) {
             (Self::Online, false) => "在线".to_owned(),
             (Self::Online, true) => "online".to_owned(),
+            (Self::SessionOnly, false) => "仅协议会话，需重新扫码".to_owned(),
+            (Self::SessionOnly, true) => "session_only".to_owned(),
             (Self::Stale, false) => "需重新登录".to_owned(),
             (Self::Stale, true) => "sign-in expired".to_owned(),
             (Self::Offline, false) => "离线".to_owned(),
@@ -37,6 +43,7 @@ impl AccountState {
     pub fn from_wire(value: &str) -> Self {
         match value.to_ascii_lowercase().as_str() {
             "online" => Self::Online,
+            "session_only" => Self::SessionOnly,
             "stale" | "expired" => Self::Stale,
             _ => Self::Offline,
         }
@@ -167,8 +174,14 @@ mod tests {
     fn state_labels_are_stable() {
         assert_eq!(AccountState::Online.label(false), "在线");
         assert_eq!(AccountState::Stale.label(true), "sign-in expired");
+        assert_eq!(AccountState::SessionOnly.label(true), "session_only");
         assert_eq!(AccountState::from_wire("expired"), AccountState::Stale);
+        assert_eq!(AccountState::from_wire("session_only"), AccountState::SessionOnly);
         assert_eq!(AccountState::from_wire("nonsense"), AccountState::Offline);
+        assert_eq!(
+            serde_json::to_string(&AccountState::SessionOnly).unwrap(),
+            "\"session_only\""
+        );
     }
 
     #[test]

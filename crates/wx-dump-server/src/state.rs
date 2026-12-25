@@ -38,6 +38,8 @@ pub struct AppState {
     pub launch_leases: Arc<Mutex<HashMap<String, LaunchLease>>>,
     /// Last Mini Program listing, reused for a few seconds.
     pub programs_cache: Arc<Mutex<ProgramsCache>>,
+    /// Recent AppIDs touched per account, for failure diagnostics (3 min / 12 max).
+    pub recent_appids: Arc<Mutex<HashMap<String, Vec<(i64, String)>>>>,
 }
 
 /// A short-lived, one-time launch lease bound to the selected account.
@@ -77,11 +79,49 @@ impl AppState {
             logins: Arc::new(Mutex::new(HashMap::new())),
             launch_leases: Arc::new(Mutex::new(HashMap::new())),
             programs_cache: Arc::new(Mutex::new(ProgramsCache::default())),
+            recent_appids: Arc::new(Mutex::new(HashMap::new())),
         };
         state
             .events
             .publish("info", format!("workspace: {}", state.workspace.display()));
         Ok(state)
+    }
+
+    /// Records one AppID the account just touched, for death-context diagnostics.
+    /// Only identifiers are kept, never payloads or credentials.
+    pub fn record_appid(&self, identity: &str, appid: &str) {
+        if identity.is_empty() || appid.is_empty() {
+            return;
+        }
+        let now = wx_dump_remote::store::now();
+        let mut map = self
+            .recent_appids
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let entries = map.entry(identity.to_owned()).or_default();
+        entries.retain(|(at, _)| now - *at <= 180);
+        entries.retain(|(_, existing)| existing != appid);
+        entries.push((now, appid.to_owned()));
+        while entries.len() > 12 {
+            entries.remove(0);
+        }
+    }
+
+    /// AppIDs touched by the account in the last 3 minutes, newest first.
+    pub fn recent_appids(&self, identity: &str, now: i64) -> Vec<String> {
+        let map = self
+            .recent_appids
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(entries) = map.get(identity) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .rev()
+            .filter(|(at, _)| now - *at <= 180)
+            .map(|(_, appid)| appid.clone())
+            .collect()
     }
 
     /// Resolves a caller-supplied input path against the workspace.
@@ -113,5 +153,26 @@ impl AppState {
             }
             None => self.workspace.join(fallback_name),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_appids_are_deduplicated_bounded_and_scoped_to_one_account() {
+        let state = AppState::new(None, None).unwrap();
+        let now = wx_dump_remote::store::now();
+        for i in 0..15 {
+            state.record_appid("pcmgr:1", &format!("wx{i:016x}"));
+        }
+        state.record_appid("pcmgr:1", "wx0000000000000001");
+        state.record_appid("pcmgr:2", "wx9999999999999999");
+        let recent = state.recent_appids("pcmgr:1", now);
+        assert_eq!(recent.len(), 12);
+        assert_eq!(recent[0], "wx0000000000000001");
+        assert_eq!(state.recent_appids("pcmgr:2", now), vec!["wx9999999999999999"]);
+        assert!(state.recent_appids("pcmgr:1", now + 181).is_empty());
     }
 }

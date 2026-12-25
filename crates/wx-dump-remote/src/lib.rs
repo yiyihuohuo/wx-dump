@@ -68,6 +68,8 @@ const DEFAULT_KEEPALIVE_AHEAD_SECS: i64 = 240;
 
 /// The reference rotates the native iLink session at most every 18 hours.
 const ILINK_RENEW_AGE_SECS: i64 = 18 * 60 * 60;
+/// Backoff after a native standby AutoAuth failure, mirroring yyb's 30 minutes.
+const NATIVE_KEEPALIVE_BACKOFF: i64 = 30 * 60;
 /// Bounded retries for transient network failures in the native transport
 /// (`Post ...: EOF` on the first confirm).
 const LOGIN_BUFFER_ATTEMPTS: u32 = 3;
@@ -143,6 +145,15 @@ static KEEPALIVE_RETRY: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 /// Key that identifies one account for locking and retry bookkeeping.
 fn keepalive_key(account: &Account) -> String {
     format!("{}:{}", account.provider.id(), account.effective_identity())
+}
+
+/// Independent keepalive tracks: channel credentials and the native iLink session.
+/// A failure on one track must not hold back the other (standby native rotation).
+const TRACK_CREDENTIALS: &str = "credentials";
+const TRACK_NATIVE: &str = "native";
+
+fn keepalive_track_key(account: &Account, track: &str) -> String {
+    format!("{}#{}", keepalive_key(account), track)
 }
 
 fn keepalive_retry_at(key: &str) -> Option<i64> {
@@ -227,6 +238,38 @@ fn definitive_credential_failure(err: &Error) -> bool {
         .iter()
         .any(|word| text.contains(word));
     refresh_token && invalid
+}
+
+/// Whether QQ Browser channel credentials can still be refreshed at the access API.
+fn qbbrowser_can_refresh(credentials: &crate::session::Credentials) -> bool {
+    !credentials.open_id.is_empty() && !credentials.refresh_token.is_empty()
+}
+
+/// State to assign after a definitive credential revocation. A usable native
+/// iLink session is retained as a standby (`SessionOnly`) instead of discarded.
+fn revoked_credential_state(session_usable: bool) -> AccountState {
+    if session_usable {
+        AccountState::SessionOnly
+    } else {
+        AccountState::Stale
+    }
+}
+
+/// Accounts that rely on native iLink AutoAuth keepalive and recovery because
+/// their channel credentials cannot be refreshed: `session_only` accounts and
+/// browser-bridge QQ Browser imports without a social WeChat refresh token.
+fn is_native_only_account(account: &Account) -> bool {
+    if account.state == AccountState::SessionOnly {
+        return true;
+    }
+    if account.provider != Channel::Qbbrowser {
+        return false;
+    }
+    !account
+        .session
+        .as_ref()
+        .and_then(|session| session.credentials.as_ref())
+        .is_some_and(qbbrowser_can_refresh)
 }
 
 /// Ceiling for a single upstream fetch, however deep the page is.
@@ -315,7 +358,12 @@ pub fn account_health(account: &Account, now: i64) -> AccountHealth {
     let launch_usable = session.is_some() && has_ticket && channel_ready;
     let transfer_usable = session_usable;
     let usable = launch_usable || transfer_usable;
-    let requires_login = account.state == AccountState::Stale || !usable;
+    // SessionOnly means channel authorization was revoked but a usable native
+    // iLink session remains: re-scan is required for channel work, while
+    // transfer_usable still reports what the retained session can do.
+    let requires_login = account.state == AccountState::Stale
+        || account.state == AccountState::SessionOnly
+        || !usable;
     let healthy = account.state == AccountState::Online && usable && !expired;
     let last_error = if account.last_error.is_empty() && account.last_error_code.is_empty() {
         None
@@ -845,7 +893,11 @@ impl Remote {
         session.launch_buffer = launch_buffer;
         let checked_at = store::now();
         account.session = Some(session);
-        account.state = AccountState::Online;
+        // SessionOnly is terminal for channel authorization: a native session
+        // rotation keeps the protocol usable but does not restore OAuth access.
+        if account.state != AccountState::SessionOnly {
+            account.state = AccountState::Online;
+        }
         account.last_refresh_at = checked_at;
         account.last_checked_at = checked_at;
         account.next_check_at = next_check_after(
@@ -892,7 +944,12 @@ impl Remote {
                 renewed.launch_buffer = session.launch_buffer.clone();
                 let checked_at = store::now();
                 account.session = Some(renewed);
-                account.state = AccountState::Online;
+                // SessionOnly is terminal for channel authorization: a native
+                // AutoAuth rotation keeps the standby usable but does not restore
+                // the revoked channel credentials.
+                if account.state != AccountState::SessionOnly {
+                    account.state = AccountState::Online;
+                }
                 account.last_refresh_at = checked_at;
                 account.last_checked_at = checked_at;
                 if account.next_check_at == 0
@@ -974,10 +1031,19 @@ impl Remote {
             .collect()
     }
 
-    /// One background attempt, including the retry backoff after a failure.
+    /// One background attempt, including independent per-track retry backoff.
+    ///
+    /// Channel credentials and the native iLink session are separate tracks: a
+    /// channel rejection must not block the standby native rotation, and a
+    /// native failure must not suppress channel credential renewal.
     fn keepalive_one(&self, account: &mut Account, ahead_secs: i64) -> Result<Account> {
         let key = keepalive_key(account);
-        if keepalive_retry_at(&key).is_some_and(|at| store::now() < at) {
+        let cred_key = keepalive_track_key(account, TRACK_CREDENTIALS);
+        let native_key = keepalive_track_key(account, TRACK_NATIVE);
+        let now = store::now();
+        let cred_blocked = keepalive_retry_at(&cred_key).is_some_and(|at| now < at);
+        let native_blocked = keepalive_retry_at(&native_key).is_some_and(|at| now < at);
+        if cred_blocked && native_blocked {
             return Ok(account.clone());
         }
         let account_lock = keepalive_lock(&key);
@@ -992,19 +1058,59 @@ impl Remote {
             Some(latest) => latest,
             None => return Ok(account.clone()),
         };
-        match self.keepalive_account(&mut latest, ahead_secs) {
-            Ok(()) => {
-                keepalive_clear_retry(&key);
-                Ok(latest)
+        let mut first_error: Option<Error> = None;
+        if !cred_blocked {
+            match self.refresh_credentials_if_due(&mut latest, ahead_secs) {
+                Ok(()) => keepalive_clear_retry(&cred_key),
+                Err(err) => {
+                    keepalive_set_retry(&cred_key, keepalive_retry_at_after(&err, &latest));
+                    first_error = Some(err);
+                }
             }
-            Err(err) => {
-                keepalive_set_retry(&key, keepalive_retry_at_after(&err, &latest));
-                Err(err)
+        }
+        if !native_blocked {
+            match self.renew_native_session_if_due(&mut latest) {
+                Ok(()) => keepalive_clear_retry(&native_key),
+                Err(err) => {
+                    keepalive_set_retry(&native_key, store::now() + NATIVE_KEEPALIVE_BACKOFF);
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(latest),
         }
     }
 
+    /// Manual check: run both independent tracks, ignoring background backoff.
     fn keepalive_account(&self, account: &mut Account, ahead_secs: i64) -> Result<()> {
+        let credential = self.refresh_credentials_if_due(account, ahead_secs);
+        let native = if account.state == AccountState::Stale {
+            Ok(())
+        } else {
+            self.renew_native_session_if_due(account)
+        };
+        credential.and(native)
+    }
+
+    /// Channel credential renewal track. Skipped for `SessionOnly` and other
+    /// native-only accounts whose channel credentials can no longer be renewed.
+    fn refresh_credentials_if_due(
+        &self,
+        account: &mut Account,
+        ahead_secs: i64,
+    ) -> Result<()> {
+        // A confirmed revocation is not retried: only a new scan can replace it,
+        // and retrying would just repeat the refused request upstream.
+        if account.state == AccountState::Stale
+            || account.state == AccountState::SessionOnly
+            || is_native_only_account(account)
+        {
+            return Ok(());
+        }
         let now = store::now();
         let session = account
             .session
@@ -1013,21 +1119,11 @@ impl Remote {
         let mut credentials = session.credentials.clone().ok_or_else(|| {
             Error::InvalidArgument("account has no channel credentials".to_owned())
         })?;
-
-        // A confirmed revocation is not retried: only a new scan can replace it,
-        // and retrying would just repeat the refused request upstream.
-        if account.state == AccountState::Stale {
-            return Ok(());
-        }
         let provider = credentials.provider;
-        let credential_due = channel::due(provider, &credentials, now, ahead_secs);
-        let ilink_due = ilink_renewal_due(&session, account, now);
-        if !credential_due && !ilink_due {
-            // Nothing to do yet; the server checks often and refreshes early,
-            // not on a fixed "rotate every tick" schedule.
+        if !channel::due(provider, &credentials, now, ahead_secs) {
             return Ok(());
         }
-        if credential_due {
+        {
             // The channel knows its own renewal chain (App Store: refresh, then one
             // signed check-login when the gateway wraps the rejection with -109).
             let expected = account.clone();
@@ -1038,9 +1134,12 @@ impl Remote {
                 // Only a definitive credential rejection marks the account expired;
                 // a network or proxy failure says nothing about the session.
                 let checked_at = store::now();
-                let stale = definitive_credential_failure(&err);
-                if stale {
-                    account.state = AccountState::Stale;
+                let revoked = definitive_credential_failure(&err);
+                if revoked {
+                    // Keep a usable native iLink session as a standby: channel
+                    // authorization is dead, but protocol operations can continue
+                    // until the session expires (yyb `session_only` semantics).
+                    account.state = revoked_credential_state(session.is_usable());
                 }
                 account.last_checked_at = checked_at;
                 account.last_error_code = err.code().to_owned();
@@ -1051,7 +1150,7 @@ impl Remote {
                 // Best effort: if a re-scan replaced this record during the network
                 // call, that newer record must win and its health stays intact.
                 let _ = self.store.update_existing(&expected, account);
-                if stale {
+                if account.state == AccountState::Stale {
                     if let Some((provider, guid)) = account_subscription_target(account) {
                         self.release_unused_device_subscription(provider, &guid);
                     }
@@ -1118,22 +1217,26 @@ impl Remote {
             }
         }
 
-        // The native iLink session has its own lifetime; rotate it with
-        // AutoAuth independently of the OAuth/credential renewal schedule.
-        let current_session = account.session.clone();
-        if let Some(current_session) = current_session {
-            if current_session.is_usable()
-                && ilink_renewal_due(&current_session, account, store::now())
-            {
-                let expected = account.clone();
-                if let Err(err) =
-                    self.renew_ilink_session(account, &expected, &current_session)
-                {
-                    return Err(err);
-                }
-            }
-        }
         Ok(())
+    }
+
+    /// Native iLink standby track, independent of channel credential renewal.
+    /// Rotates the session with AutoAuth when due, or rebuilds it from a fresh
+    /// login buffer if AutoAuth is refused. Never marks the account Stale.
+    fn renew_native_session_if_due(&self, account: &mut Account) -> Result<()> {
+        if account.state == AccountState::Stale {
+            return Ok(());
+        }
+        let Some(current_session) = account.session.clone() else {
+            return Ok(());
+        };
+        if !current_session.is_usable()
+            || !ilink_renewal_due(&current_session, account, store::now())
+        {
+            return Ok(());
+        }
+        let expected = account.clone();
+        self.renew_ilink_session(account, &expected, &current_session)
     }
 
     /// Whether the stored record is still the one this refresh started from.
@@ -2021,5 +2124,70 @@ mod tests {
                 .access_token,
             "at"
         );
+    }
+
+    #[test]
+    fn session_only_retains_transfer_capability_and_requires_rescan() {
+        let mut acc = account("standby");
+        acc.state = AccountState::SessionOnly;
+        acc.session = Some(Session {
+            uin: 42,
+            app_session_key: "session".to_owned(),
+            device_id: "device".to_owned(),
+            ..Session::default()
+        });
+        let health = account_health(&acc, 1000);
+        assert_eq!(health.state, "session_only");
+        assert!(health.requires_login);
+        assert!(!health.healthy);
+        assert!(health.session_usable);
+        assert!(health.transfer_usable);
+    }
+
+    #[test]
+    fn credential_revocation_keeps_a_usable_native_session_as_standby() {
+        assert_eq!(revoked_credential_state(true), AccountState::SessionOnly);
+        assert_eq!(revoked_credential_state(false), AccountState::Stale);
+        let rejection = Error::Upstream(
+            "CheckWXToken WXRefresh catch error, code: 40030, msg invalid refresh_token".to_owned(),
+        );
+        assert!(definitive_credential_failure(&rejection));
+        assert!(!definitive_credential_failure(&Error::Network(
+            "connection reset".to_owned()
+        )));
+    }
+
+    #[test]
+    fn native_only_accounts_skip_channel_renewal() {
+        let mut acc = account("standby");
+        assert!(!is_native_only_account(&acc));
+        acc.state = AccountState::SessionOnly;
+        assert!(is_native_only_account(&acc));
+        acc.state = AccountState::Online;
+        acc.provider = Channel::Qbbrowser;
+        assert!(is_native_only_account(&acc));
+        acc.session = Some(Session {
+            credentials: Some(crate::session::Credentials {
+                provider: Channel::Qbbrowser,
+                open_id: "o1".to_owned(),
+                refresh_token: "rt".to_owned(),
+                ..Default::default()
+            }),
+            ..Session::default()
+        });
+        assert!(!is_native_only_account(&acc));
+    }
+
+    #[test]
+    fn keepalive_tracks_have_independent_backoff_keys() {
+        let acc = account("tracks");
+        let cred = keepalive_track_key(&acc, TRACK_CREDENTIALS);
+        let native = keepalive_track_key(&acc, TRACK_NATIVE);
+        assert_ne!(cred, native);
+        keepalive_set_retry(&cred, 5000);
+        assert!(keepalive_retry_at(&cred).is_some());
+        assert!(keepalive_retry_at(&native).is_none());
+        keepalive_clear_retry(&cred);
+        assert!(keepalive_retry_at(&cred).is_none());
     }
 }

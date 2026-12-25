@@ -48,6 +48,7 @@ mod state;
 pub mod system;
 mod util;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -146,6 +147,9 @@ fn start_keepalive_task(state: state::AppState) {
         .unwrap_or(240);
     std::thread::spawn(move || {
         tracing::info!(target: "wx-dump::server", interval = seconds, ahead, "account keepalive started");
+        // First failure timestamp and last reminder timestamp per account,
+        // mirroring yyb `renewalFailureNotifyAfter` (30 minutes).
+        let mut renewal_failures: HashMap<String, (i64, i64)> = HashMap::new();
         loop {
             let remote = match wx_dump_remote::Remote::open() {
                 Ok(remote) => remote,
@@ -165,6 +169,7 @@ fn start_keepalive_task(state: state::AppState) {
                 match result {
                     Ok(account) => {
                         ok += 1;
+                        renewal_failures.remove(key);
                         state.events.publish_typed(
                             Some("account.keepalive"),
                             "info",
@@ -179,18 +184,38 @@ fn start_keepalive_task(state: state::AppState) {
                             .ok()
                             .flatten()
                             .is_some_and(|health| health.requires_login);
+                        let now = wx_dump_remote::store::now();
+                        if stale {
+                            renewal_failures.remove(key);
+                        } else {
+                            let entry = renewal_failures.entry(key.clone()).or_insert((now, now));
+                            if now - entry.1 >= 30 * 60 {
+                                state.events.publish_typed(
+                                    Some("account.renewal.failing"),
+                                    "warn",
+                                    format!(
+                                        "keepalive has been failing for {} minutes: {identity}: {err}",
+                                        (now - entry.0) / 60
+                                    ),
+                                    Some(identity),
+                                );
+                                entry.1 = now;
+                            }
+                        }
                         let kind = if stale {
                             "account.expired"
                         } else {
                             "account.keepalive.failed"
                         };
                         let level = if stale { "error" } else { "warn" };
-                        state.events.publish_typed(
-                            Some(kind),
-                            level,
-                            format!("keepalive failed: {identity}: {err}"),
-                            Some(identity),
-                        );
+                        let mut message = format!("keepalive failed: {identity}: {err}");
+                        if stale {
+                            let recent = state.recent_appids(identity, now);
+                            if !recent.is_empty() {
+                                message.push_str(&format!(" (recent appids: {})", recent.join(", ")));
+                            }
+                        }
+                        state.events.publish_typed(Some(kind), level, message, Some(identity));
                     }
                 }
             }

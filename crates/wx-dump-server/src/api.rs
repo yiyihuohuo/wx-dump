@@ -1120,7 +1120,10 @@ mod remote_impl {
         }
     }
 
-    pub(super) async fn transfer(Json(body): Json<TransferBody>) -> Response {
+    pub(super) async fn transfer(
+        State(state): State<AppState>,
+        Json(body): Json<TransferBody>,
+    ) -> Response {
         if body.appid.trim().is_empty() || body.cgi_path.trim().is_empty() {
             return failure(
                 "ilink transfer",
@@ -1149,6 +1152,7 @@ mod remote_impl {
             let remote = client()?;
             let execute = |remote: &Remote| {
                 let account = remote.resolve_account()?;
+                state.record_appid(&account.effective_identity(), &appid);
                 let session = account.session.as_ref().ok_or_else(|| {
                     wx_dump_remote::Error::SessionExpired(
                         "selected account has no session".to_owned(),
